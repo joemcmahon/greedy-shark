@@ -1,4 +1,5 @@
-.env
+# Secrets, including backup copies such as .env.bak
+.env*
 monitor-venv
 .grace_period_until
 .auto_suspended_streamers
@@ -6,7 +7,8 @@ monitor-venv
 __pycache__/
 
 # Per-station config and runtime state (the *.example files stay tracked)
-stations/*.env
+stations/*.env*
+!stations/*.env.example
 stations.json
 state/
 
