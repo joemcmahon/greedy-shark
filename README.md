@@ -67,7 +67,7 @@ The Shark expects the following on your Discord server. You need the "Manage Ser
 
 1. **Find your station's shortcode.** It's the short name in your station's URLs, e.g. `my_station` in `https://azuracast.example.com/public/my_station`. The numeric station ID also works. This is `AZURACAST_STATION_ID`.
 2. **Create an API key**: user menu (top right) → *My API Keys* → *Add API Key*. This is `AZURACAST_API_KEY`.
-   - The key acts with the permissions of the Azuracast user who created it. That user needs to be able to view the station and to manage its streamers/DJs. The Shark reads now-playing data, lists streamers, enables or disables streamer accounts, and disconnects a live streamer.
+   - The key acts with the permissions of the Azuracast user who created it. That user's role needs these station permissions: *View Station Page*, *Manage Station Streamers*, and *Manage Station Broadcasting*. Without the last one, `!shark` can suspend a streamer but not disconnect them. The Shark reads now-playing data, lists streamers, enables or disables streamer accounts, and disconnects a live streamer.
    - A dedicated Azuracast user for the Shark, with a role limited to that station, is a good idea.
 3. **Streamers/DJs** must be set up in Azuracast (Station → Streamers/DJs). `!shark` and `!unshark` work by toggling a streamer account's *enabled* flag, and use the numeric ID that `!streamers` lists.
 
@@ -235,7 +235,7 @@ This catches situations where the streamer has fallen asleep or walked away, for
 
 The Shark finds the live streamer's ID by matching the name Azuracast reports against the streamer list (display name first, then username). If it can't find exactly one match, the alerts say to use `!streamers` to look the ID up instead.
 
-The Shark does not auto-suspend when a streamer is connected — staff use `!shark` to manually suspend when they judge it necessary. `!shark` both disables the streamer's account and disconnects them if they're live.
+The Shark does not auto-suspend when a streamer is connected — staff use `!shark` to manually suspend when they judge it necessary. `!shark` both disables the streamer's account and disconnects them if they're live. If the disconnect fails, run `!shark` again to retry it. The suspension lasts until `!unshark`, even if the station is set to re-enable streamers some time after a disconnect.
 
 ### Audio Detection Resets Timer
 Any time audio is detected, all timers reset. This means streamers can make "please stand by" announcements or play brief audio clips to keep their connection active while working through issues.

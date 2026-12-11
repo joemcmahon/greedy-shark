@@ -2,7 +2,7 @@ import json
 import os
 import time
 import pytest
-from unittest.mock import Mock, AsyncMock
+from unittest.mock import Mock, AsyncMock, call
 from grace_period_bot import (
     handle_shark,
     handle_unshark,
@@ -128,8 +128,39 @@ class TestHandleShark:
         send_fn, msgs = await capture()
         client = mock_client(is_live=True, live_sid=42)
         await handle_shark("42", send_fn, client, track_fn=Mock())
-        client.disconnect_streamer.assert_called_once_with(42)
+        # The second suspend cancels Azuracast's automatic re-enable.
+        assert [c for c in client.method_calls if c[0] != "get_all_streamers"] == [
+            call.suspend_streamer(42),
+            call.check_streamer_connected(),
+            call.disconnect_streamer(),
+            call.suspend_streamer(42),
+        ]
+        assert "suspended and disconnected" in msgs[0]
+
+    async def test_warns_when_second_suspend_fails(self):
+        send_fn, msgs = await capture()
+        client = mock_client(is_live=True, live_sid=42)
+        client.suspend_streamer.side_effect = [True, False]
+        await handle_shark("42", send_fn, client, track_fn=Mock())
         assert "disconnected" in msgs[0]
+        assert "re-enable" in msgs[0]
+
+    async def test_already_suspended_but_live_is_disconnected(self):
+        send_fn, msgs = await capture()
+        track_fn = Mock()
+        client = mock_client(streamers=[streamer(active=False)], is_live=True, live_sid=42)
+        await handle_shark("42", send_fn, client, track_fn=track_fn)
+        client.disconnect_streamer.assert_called_once_with()
+        client.suspend_streamer.assert_called_once_with(42)
+        track_fn.assert_not_called()
+        assert "already suspended and has now been disconnected" in msgs[0]
+
+    async def test_unidentified_live_streamer_is_not_disconnected(self):
+        send_fn, msgs = await capture()
+        client = mock_client(is_live=True, live_sid=None)
+        await handle_shark("42", send_fn, client, track_fn=Mock())
+        client.disconnect_streamer.assert_not_called()
+        assert "nobody was disconnected" in msgs[0]
 
     async def test_no_disconnect_when_streamer_not_live(self):
         send_fn, msgs = await capture()
@@ -148,7 +179,9 @@ class TestHandleShark:
         client = mock_client(is_live=True, live_sid=42, disconnect_ok=False)
         await handle_shark("42", send_fn, client, track_fn=Mock())
         assert "suspended" in msgs[0]
-        assert "disconnect" in msgs[0].lower()
+        assert "disconnect failed" in msgs[0]
+        # A failed disconnect can still have scheduled an automatic re-enable.
+        assert client.suspend_streamer.call_count == 2
 
 
 # ---------------------------------------------------------------------------

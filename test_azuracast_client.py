@@ -72,3 +72,26 @@ class TestCheckStreamerConnected:
         with patch("azuracast_client.requests.get", get):
             assert client().check_streamer_connected() == (False, "", None)
         assert get.call_count == 1
+
+
+class TestSuspendAndDisconnect:
+    """Checks the actual requests: a wrong URL only shows up as a 404 in production."""
+
+    def test_disconnect_posts_to_backend_disconnect(self):
+        with patch("azuracast_client.requests.post", return_value=response(200, {})) as post:
+            assert client().disconnect_streamer() is True
+        post.assert_called_once()
+        assert post.call_args.args == (
+            "https://azuracast.example.com/api/station/my_station/backend/disconnect",)
+        assert post.call_args.kwargs["headers"] == {"X-API-Key": "key"}
+
+    def test_disconnect_reports_permission_error(self):
+        with patch("azuracast_client.requests.post", return_value=response(403, {})):
+            assert client().disconnect_streamer() is False
+
+    def test_suspend_clears_scheduled_reactivation(self):
+        with patch("azuracast_client.requests.put", return_value=response(200, {})) as put:
+            assert client().suspend_streamer(15) is True
+        assert put.call_args.args == (
+            "https://azuracast.example.com/api/station/my_station/streamer/15",)
+        assert put.call_args.kwargs["json"] == {"is_active": False, "reactivate_at": None}

@@ -60,8 +60,11 @@ class AzuracastClient:
             return False
         try:
             url = f"{self.base_url}/api/station/{self.station_id}/streamer/{streamer_id}"
+            # A null reactivate_at drops any pending automatic re-enable (see
+            # disconnect_streamer), so the suspension lasts until !unshark.
             resp = requests.put(url, headers=self._headers,
-                                json={"is_active": False}, timeout=10)
+                                json={"is_active": False, "reactivate_at": None},
+                                timeout=10)
             if resp.status_code in [200, 204]:
                 logging.info("Suspended streamer ID %s", streamer_id)
                 return True
@@ -71,15 +74,24 @@ class AzuracastClient:
             logging.error("Error suspending streamer: %s", e)
             return False
 
-    def disconnect_streamer(self, streamer_id: int) -> bool:
+    def disconnect_streamer(self) -> bool:
+        """Drop whoever is live on the station; needs "Manage Station Broadcasting".
+
+        Azuracast can't target one streamer, so check who is live first. If the
+        station has a "deactivate streamer on disconnect" time set, Azuracast
+        also schedules the streamer's automatic re-enable; call
+        suspend_streamer() afterwards to cancel that.
+        """
         if not self._configured():
             logging.error("Azuracast API not configured. Cannot disconnect streamer.")
             return False
         try:
-            url = f"{self.base_url}/api/station/{self.station_id}/streamer/{streamer_id}/broadcast"
-            resp = requests.delete(url, headers=self._headers, timeout=10)
+            # Azuracast restarts the whole backend on an unrecognized action
+            # here, so "disconnect" must be spelled exactly.
+            url = f"{self.base_url}/api/station/{self.station_id}/backend/disconnect"
+            resp = requests.post(url, headers=self._headers, timeout=10)
             if resp.status_code in [200, 204]:
-                logging.info("Disconnected streamer ID %s", streamer_id)
+                logging.info("Disconnected the live streamer")
                 return True
             logging.error("Failed to disconnect: %s - %s", resp.status_code, resp.text)
             return False
