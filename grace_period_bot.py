@@ -271,21 +271,39 @@ async def handle_shark(streamer_id, send_fn, client,
             await send_fn(f"❌ No streamer found with ID `{sid}`. Use `!streamers` to see valid IDs.")
             return
         name = target.get('display_name', f'ID {sid}')
-        if not target.get('is_active', True):
-            await send_fn(f"ℹ️ **{name}** (ID: `{sid}`) is already suspended.")
-            return
-        if client.suspend_streamer(sid):
+        # An already-suspended streamer can still be on the air: suspending only
+        # blocks new connections. So !shark again retries the disconnect.
+        was_active = target.get('is_active', True)
+        if was_active:
+            if not client.suspend_streamer(sid):
+                await send_fn(f"❌ Failed to suspend **{name}** (ID: `{sid}`) via Azuracast API. Check logs.")
+                return
             track_fn(sid, name, reason="staff action via !shark")
-            is_live, _, live_sid = client.check_streamer_connected()
-            if is_live and live_sid == sid:
-                if client.disconnect_streamer(sid):
-                    await send_fn(f"🦈 **{name}** (ID: `{sid}`) has been suspended and disconnected by {author_name}.")
-                else:
-                    await send_fn(f"🦈 **{name}** (ID: `{sid}`) has been suspended by {author_name} (disconnect failed — they may drop on their own).")
-            else:
-                await send_fn(f"🦈 **{name}** (ID: `{sid}`) has been suspended by {author_name}.")
+        who = f"**{name}** (ID: `{sid}`)"
+        done = f"🦈 {who} has been suspended by {author_name}" if was_active else f"ℹ️ {who} is already suspended"
+
+        is_live, live_name, live_sid = client.check_streamer_connected()
+        if is_live and live_sid is None:
+            await send_fn(f"{done}, but I couldn't tell whether they are the live streamer "
+                          f"(**{live_name or 'unknown'}**), so nobody was disconnected. "
+                          "If it's them, disconnect them in Azuracast.")
+            return
+        if not is_live or live_sid != sid:
+            await send_fn(f"{done}.")
+            return
+        if not client.disconnect_streamer():
+            message = (f"{done}, but the disconnect failed — they are probably still on the air. "
+                       f"Try `!shark {sid}` again, or disconnect them in Azuracast.")
+        elif was_active:
+            message = f"🦈 {who} has been suspended and disconnected by {author_name}."
         else:
-            await send_fn(f"❌ Failed to suspend **{name}** (ID: `{sid}`) via Azuracast API. Check logs.")
+            message = f"🦈 {who} was already suspended and has now been disconnected by {author_name}."
+        # Even a failed disconnect can schedule an automatic re-enable; suspend
+        # again to cancel it.
+        if not client.suspend_streamer(sid):
+            message += (" ⚠️ Couldn't confirm the suspension afterwards, so Azuracast may re-enable "
+                        "them automatically — check `!streamers`.")
+        await send_fn(message)
     except Exception as e:
         await send_fn(f"❌ Error: {str(e)}")
 
