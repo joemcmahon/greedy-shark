@@ -126,10 +126,15 @@ From the project directory:
 # FIRST, follow "Multiple stations" below: create stations/<name>.env from the
 # examples, create stations.json, and (if upgrading) migrate the old state files.
 
-# Build and start the bot and the radiospiral monitor
-docker compose up -d --build
+# Check the config, build, start, and watch until healthy (recommended)
+./deploy.sh
 
-# Also start the secondary stations' monitors (pulse, inner, outer)
+# Only run the checks; change nothing
+./deploy.sh --check
+
+# By hand instead: the bot and the radiospiral monitor...
+docker compose up -d --build
+# ...plus the secondary stations' monitors (pulse, inner, outer)
 docker compose --profile secondary up -d --build
 
 # Watch the logs
@@ -143,6 +148,7 @@ This builds one image (Python 3.10 + ffmpeg) and starts the `monitor-radiospiral
 
 Notes:
 - The containers get `.env` (and, for monitors, `stations/<name>.env`) at startup through `env_file`; they are not baked into the image. After editing them, run `docker compose up -d` again to recreate the containers.
+- `deploy.sh` refuses to deploy if `.env`, `stations.json`, or a listed station's `stations/<name>.env` is missing or is a directory, if old single-station state files are still in the project root, or if `docker compose config` fails. It adds `--profile secondary` when `stations.json` lists any station other than radiospiral (the profile starts all three secondary monitors, so all three env files must exist). After `up` it watches the containers: any restart fails the deploy at once and prints the last log lines; otherwise it succeeds once `check_shark_health.sh` passes and at least `DEPLOY_SETTLE` seconds (default 60) have gone by, and gives up after `DEPLOY_TIMEOUT` seconds (default 180). Exit codes: 0 deployed and healthy, 1 checks failed (nothing deployed) or not healthy in time, 2 `up` failed or a container would not stay up.
 - `check_shark_health.sh` reports the status, health, and restart count of every container in the compose project. It exits 0 when everything is healthy, 1 when something is running but unhealthy, and 2 when any container is not running, so you can run it from cron.
 
 ### Multiple stations
@@ -152,9 +158,9 @@ One bot and one monitor per station. Setup:
 1. Put the settings shared by every station (webhook, bot token, Azuracast URL and key, staff role) in `.env`. Secrets belong only there, never in `stations/*.env`.
 2. For each station, copy `stations/<name>.env.example` to `stations/<name>.env` and fill it in. It sets `STATION_NAME`, `STREAM_URL`, `AZURACAST_STATION_ID`, `STATE_DIR=/state`, and `STREAMERS_ENABLED`. It is loaded after `.env`, so it overrides it. The shortcodes and stream URLs in the pulse, inner, and outer examples are placeholders: confirm them against Azuracast.
 3. Copy `stations.json.example` to `stations.json`. The bot reads it (path from `STATIONS_FILE`) to learn the station names and where each station's state lives. At most one station may have `"streamers_enabled": true`; the streamer commands apply to that one.
-4. **Create `stations.json` before the first `up`.** The bot's bind mount points at it; if the file does not exist, Docker creates a *directory* with that name and the bot crash-loops with "cannot read file" (from memory of Docker's behaviour; not yet verified on the test server).
+4. **Create `stations.json` before the first `up`.** The bot's bind mount points at it; if the file does not exist, Docker creates a *directory* with that name and the bot crash-loops with "cannot read file" (this happened in production on 2026-12-11). `deploy.sh` checks for it.
 5. **Move the two station-specific settings out of `.env`.** If your `.env` came from an older single-station install it still holds `STREAM_URL` and `AZURACAST_STATION_ID` for radiospiral. Move just those two settings into `stations/radiospiral.env` and delete them from `.env`. A station env file that omits them then fails loudly instead of silently inheriting radiospiral's stream. Leave `AZURACAST_API_KEY` and the other secrets in `.env`; the bot reads only that file.
-6. Start with `docker compose up -d --build`.
+6. Start with `./deploy.sh` (or `docker compose up -d --build`).
 
 **Running fewer than four stations.** `docker compose up -d` starts only the radiospiral monitor and the bot: the pulse, inner, and outer monitors are in the Compose profile `secondary`. Add `--profile secondary` (or set `COMPOSE_PROFILES=secondary` in the environment or in `.env`) to start them too, for example `docker compose --profile secondary up -d`. The bot waits only for the radiospiral monitor. `stations.json` may list only the stations that actually exist, so a one-station install lists just radiospiral. Note that `docker compose down` only stops services whose profile is active, so use the same `--profile` flag with `down`. Profile behaviour is written from memory of Docker Compose and is **unverified until run on the test server**.
 
@@ -173,7 +179,7 @@ mkdir -p state/radiospiral && mv .grace_period_until .auto_suspended_streamers .
 ```
 
 Without this, Docker creates empty `state/<name>` directories and the monitors start with empty state; the old root-level files are simply ignored.
-4. Create `stations/radiospiral.env`, `stations.json`, and the other files as above (including moving `STREAM_URL` and `AZURACAST_STATION_ID` out of `.env`), then `docker compose up -d --build`.
+4. Create `stations/radiospiral.env`, `stations.json`, and the other files as above (including moving `STREAM_URL` and `AZURACAST_STATION_ID` out of `.env`), then `./deploy.sh`, which refuses to start while old state files are still in the project root.
 
 ### Bot commands per station
 
