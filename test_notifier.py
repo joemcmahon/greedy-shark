@@ -1,4 +1,5 @@
 import pytest
+import requests
 from unittest.mock import patch, Mock
 from notifier import FileNotifier, DiscordNotifier
 
@@ -87,3 +88,46 @@ def test_no_station_name_is_unchanged():
     n = DiscordNotifier("u", "1")
     assert _posted_content(n, "send_message", "Greedy Shark is active") == \
         "\U0001F988 **Greedy Shark is active**"
+
+
+@pytest.mark.parametrize("method,args", [("send_message", ("hi",)), ("send_alert", ("x",)),
+                                         ("send_staff_message", ("hi",))])
+def test_every_post_has_timeout(method, args):
+    with patch("notifier.requests.post", return_value=Mock(status_code=204)) as post:
+        getattr(DiscordNotifier("u", "1"), method)(*args)
+    assert post.call_args.kwargs["timeout"] == 10
+
+
+def test_staff_message_pings_role():
+    with patch("notifier.requests.post", return_value=Mock(status_code=204)) as post:
+        DiscordNotifier("u", "42").send_staff_message("The Shark has crashed 5 times")
+    payload = post.call_args.kwargs["json"]
+    assert payload["content"].startswith("<@&42>")
+    assert "The Shark has crashed 5 times" in payload["content"]
+    assert payload["allowed_mentions"] == {"roles": ["42"]}
+
+
+def test_staff_message_post_error_is_swallowed():
+    with patch("notifier.requests.post", side_effect=requests.Timeout("t")):
+        DiscordNotifier("u", "1").send_staff_message("x")   # must not raise
+
+
+def test_file_notifier_staff_message(tmp_path):
+    n = FileNotifier(tmp_path / "out.jsonl")
+    n.send_staff_message("hi")
+    assert n.get_records() == [{"type": "staff_message", "content": "hi"}]
+
+
+@pytest.mark.parametrize("status,expected", [(204, True), (200, True), (500, False), (429, False)])
+def test_staff_message_reports_delivery(status, expected):
+    with patch("notifier.requests.post", return_value=Mock(status_code=status, text="")):
+        assert DiscordNotifier("u", "1").send_staff_message("x") is expected
+
+
+def test_staff_message_exception_reports_not_delivered():
+    with patch("notifier.requests.post", side_effect=requests.ConnectionError("down")):
+        assert DiscordNotifier("u", "1").send_staff_message("x") is False
+
+
+def test_file_notifier_staff_message_reports_delivered(tmp_path):
+    assert FileNotifier(tmp_path / "o.jsonl").send_staff_message("x") is True

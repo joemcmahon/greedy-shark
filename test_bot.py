@@ -698,3 +698,59 @@ class TestStreamerRouting:
         await handle_shark_help(send_fn, station_names="radiospiral, pulse")
         assert "radiospiral, pulse" in msgs[0]
         assert "!woi <station>" in msgs[0]
+
+
+# --- watcher heartbeat --------------------------------------------------------
+
+from grace_period_bot import check_watcher_heartbeat
+from heartbeat import HeartbeatWatch
+
+
+async def test_heartbeat_check_disabled_without_env():
+    send = AsyncMock()
+    await check_watcher_heartbeat(send, None, None, now=10_000)
+    send.assert_not_called()
+
+
+async def test_heartbeat_stale_posts_once(tmp_path):
+    p = tmp_path / "hb"; p.touch(); os.utime(p, (1000, 1000))
+    send = AsyncMock(); w = HeartbeatWatch(started_at=0)
+    await check_watcher_heartbeat(send, w, str(p), now=2000)
+    await check_watcher_heartbeat(send, w, str(p), now=2120)
+    send.assert_awaited_once_with("The crash watcher has stopped; someone needs to go look at it.")
+
+
+async def test_heartbeat_fresh_is_quiet(tmp_path):
+    p = tmp_path / "hb"; p.touch()
+    send = AsyncMock()
+    await check_watcher_heartbeat(send, HeartbeatWatch(started_at=0), str(p), now=time.time())
+    send.assert_not_called()
+
+
+async def test_heartbeat_missing_file_after_grace_alarms(tmp_path):
+    send = AsyncMock()
+    await check_watcher_heartbeat(send, HeartbeatWatch(started_at=0), str(tmp_path / "none"), now=1000)
+    send.assert_awaited_once()
+
+
+@pytest.mark.parametrize("hb,hook,started", [
+    (None, "https://hook", False),
+    ("/state/.watcher_heartbeat", "", False),
+    ("/state/.watcher_heartbeat", "https://hook", True),
+])
+def test_heartbeat_loop_start_gating(monkeypatch, hb, hook, started):
+    loop = Mock(); loop.is_running.return_value = False
+    monkeypatch.setattr(grace_period_bot, "watcher_heartbeat_loop", loop)
+    monkeypatch.setattr(grace_period_bot, "WATCHER_HEARTBEAT_FILE", hb)
+    monkeypatch.setattr(grace_period_bot, "DISCORD_WEBHOOK_URL", hook)
+    grace_period_bot.start_watcher_heartbeat_loop()
+    assert loop.start.called is started
+
+
+def test_heartbeat_loop_not_started_twice(monkeypatch):
+    loop = Mock(); loop.is_running.return_value = True
+    monkeypatch.setattr(grace_period_bot, "watcher_heartbeat_loop", loop)
+    monkeypatch.setattr(grace_period_bot, "WATCHER_HEARTBEAT_FILE", "/hb")
+    monkeypatch.setattr(grace_period_bot, "DISCORD_WEBHOOK_URL", "https://hook")
+    grace_period_bot.start_watcher_heartbeat_loop()
+    loop.start.assert_not_called()

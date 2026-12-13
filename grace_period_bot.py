@@ -1,6 +1,7 @@
 import os
+import asyncio
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 from dotenv import load_dotenv
 import time
 import json
@@ -12,6 +13,8 @@ from datetime import datetime, timedelta
 import sys
 sys.path.insert(0, os.path.dirname(__file__))
 from azuracast_client import AzuracastClient
+from heartbeat import HEARTBEAT_ENV, STALE_MESSAGE, HeartbeatWatch, heartbeat_mtime
+from notifier import DiscordNotifier
 from monitor_stream import (
     load_auto_suspended_streamers,
     remove_auto_suspended_streamer,
@@ -39,6 +42,14 @@ AZURACAST_BASE_URL = os.getenv("AZURACAST_BASE_URL")
 AZURACAST_API_KEY = os.getenv("AZURACAST_API_KEY")
 STATIONS_FILE = os.getenv("STATIONS_FILE", "stations.json")
 STATIONS: "list[Station]" = []  # set at startup (see __main__)
+
+# Watching the crash watcher: it touches this file every 30 s; if it goes
+# stale, the bot posts once per episode through the same webhook as every
+# other staff ping. Off when the variable is unset (non-Docker installs).
+DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
+STAFF_ROLE_ID = os.getenv("STAFF_ROLE_ID", "")
+WATCHER_HEARTBEAT_FILE = os.getenv(HEARTBEAT_ENV) or None
+WATCHER_WATCH = HeartbeatWatch(started_at=time.time()) if WATCHER_HEARTBEAT_FILE else None
 
 # Bot setup
 intents = discord.Intents.default()
@@ -447,8 +458,41 @@ async def handle_shark_status(send_fn, client,
         await say(f"❌ Error: {str(e)}")
 
 
+async def check_watcher_heartbeat(notify_fn, watch, path, now):
+    """Post STALE_MESSAGE via notify_fn once per stale-heartbeat episode."""
+    if not path or watch is None:
+        return
+    if watch.check(now, heartbeat_mtime(path)):
+        await notify_fn(STALE_MESSAGE)
+
+
+async def _notify_staff(message):
+    notifier = DiscordNotifier(DISCORD_WEBHOOK_URL, STAFF_ROLE_ID)
+    await asyncio.to_thread(notifier.send_staff_message, message)
+
+
+@tasks.loop(minutes=2)
+async def watcher_heartbeat_loop():
+    try:
+        await check_watcher_heartbeat(_notify_staff, WATCHER_WATCH,
+                                      WATCHER_HEARTBEAT_FILE, time.time())
+    except Exception as e:
+        print(f'❌ ERROR checking the crash watcher heartbeat: {e}')
+
+
+def start_watcher_heartbeat_loop():
+    if not WATCHER_HEARTBEAT_FILE:
+        return
+    if not (DISCORD_WEBHOOK_URL or "").strip():
+        print('⚠️ DISCORD_WEBHOOK_URL not set; not watching the crash watcher heartbeat')
+        return
+    if not watcher_heartbeat_loop.is_running():  # on_ready fires again on reconnect
+        watcher_heartbeat_loop.start()
+
+
 @bot.event
 async def on_ready():
+    start_watcher_heartbeat_loop()
     print(f'Grace Period Bot logged in as {bot.user}')
     print(f'Monitoring channel ID: {DISCORD_CHANNEL_ID}')
     print(f'Grace period duration: {GRACE_PERIOD_MINUTES} minutes')
