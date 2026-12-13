@@ -31,6 +31,7 @@ def test_state_paths_join_filenames():
         "/s/a/.grace_period_until",
         "/s/a/.auto_suspended_streamers",
         "/s/a/.monitor_state",
+        "/s/a/.alerts_paused",
     )
 
 
@@ -87,3 +88,7 @@ def test_streamer_station_and_names():
     assert streamer_station(stations).name == "radiospiral"
     assert streamer_station(stations[1:]) is None
     assert station_names(stations) == "radiospiral, pulse, inner, outer"
+
+
+def test_state_paths_has_alerts_paused():
+    assert state_paths("/state/x").alerts_paused == "/state/x/.alerts_paused"
