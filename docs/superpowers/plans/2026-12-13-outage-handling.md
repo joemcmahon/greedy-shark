@@ -24,6 +24,7 @@
 - Delivery: a message is pending until its send returns True; retry every tick. A new message for the same episode replaces the pending one; on resume, a pending outage message is dropped and only the resume message is sent.
 - Monitor hold: on a check where the stream was unreachable, the run so far is unreachable-only (`consecutive_unreachable_checks == consecutive_silent_checks`), and the count reaches the first alert threshold (2), the monitor calls `/api/status` once for that run; if it is down, every alert in that run is scheduled one check later (`alert_offset = 1`). Otherwise today's schedule. Alert texts report real elapsed minutes.
 - `rstest` is never in `stations.json`; the watcher handles exactly the stations listed there.
+- Outage state survives a watcher restart through the flag files: on any tick with no outage in memory, leftover valid flags are either adopted (every station still down: restore `mode` from the flag's `reason` and `since`, post nothing) or cleared (any station up, or not all down: clear every flag and send the matching resume message once). Never re-post an outage message after a restart, and never leave a flag up while a stream answers.
 - Tests: `python -m pytest -v` from the repo root.
 
 ## Review Focus
@@ -238,7 +239,7 @@ git commit -m "feat: monitors record reachability, honour the pause flag, hold o
 - Test: `test_outage.py`
 
 **Interfaces:**
-- Consumes: `write_pause_flag`, `clear_pause_flag` (Task 2); `send_staff_message`/`send_message` returning bool (Task 1); `Station` from `station.py` (`name`, `paths.monitor_state`, `paths.alerts_paused`).
+- Consumes: `write_pause_flag`, `read_pause_flag`, `clear_pause_flag` (Task 2); `send_staff_message`/`send_message` returning bool (Task 1); `Station` from `station.py` (`name`, `paths.monitor_state`, `paths.alerts_paused`).
 - Produces:
   - `station_condition(state_path: str, now: float) -> str`: `"up"` if fresh and `stream_reachable` is true (silent or not); `"down"` if fresh and `consecutive_unreachable_checks >= 2`; otherwise `"unknown"` (stale, missing, unparseable, keys absent, or only 1 unreachable check so far).
   - `class OutageWatch(stations: list[Station], notifier, api_check: Callable[[], bool], status_fn: Callable[[Station], dict | None])` with `tick(now: float) -> None` and read-only `mode` (`None` | `"azuracast_down"` | `"all_stations_down"`).
@@ -269,6 +270,13 @@ def test_undelivered_message_retried_each_tick(tmp_path): ... # notifier down: n
 def test_resume_drops_undelivered_outage_message(tmp_path): ...
     # notifier down at entry (azuracast_down); stream comes back while still undelivered; notifier up -> only RESUME_AZ recorded
 def test_api_check_error_counts_as_down(tmp_path): ...     # api_check raises -> azuracast_down
+def test_restart_mid_outage_adopts_flag_without_reposting(tmp_path): ...
+    # flags written by a previous OutageWatch (reason azuracast_down, since=100); new OutageWatch, all stations
+    # still down -> mode azuracast_down, since 100, no message; the 900 s re-check counts from the adoption tick
+def test_restart_after_streams_back_clears_leftover_flags(tmp_path): ...
+    # leftover flags (reason all_stations_down); new OutageWatch, one station up -> flags cleared,
+    # one send_message RESUME_STREAMS (RESUME_AZ for an azuracast_down flag); next tick sends nothing
+def test_expired_leftover_flag_ignored(tmp_path): ... # leftover flag past expires_at, stations up -> nothing sent, file removed
 ```
 
 - [ ] **Step 2: Run to verify they fail**
@@ -276,7 +284,7 @@ def test_api_check_error_counts_as_down(tmp_path): ...     # api_check raises ->
 Run: `python -m pytest test_outage.py -v`
 Expected: FAIL (`ModuleNotFoundError: outage`)
 
-- [ ] **Step 3: Implement `outage.py`.** State kept: `mode`, `since`, `last_api_check`, `last_repeat`, `pending: tuple[str, str] | None` (`"staff"`/`"plain"`, text). `tick` order: classify all stations; if `mode` is set and any station is `"up"` → resume (clear flags, `pending = ("plain", RESUME_AZ if mode == "azuracast_down" else RESUME_STREAMS)`); elif `mode is None` and all `"down"` → API check and enter a mode per Global Constraints (write flags, set pending, `last_api_check = last_repeat = now`); elif `mode` set → refresh flags, then the 900 s re-check/repeat rules; finally, if `pending`, send it and clear it on True.
+- [ ] **Step 3: Implement `outage.py`.** State kept: `mode`, `since`, `last_api_check`, `last_repeat`, `pending: tuple[str, str] | None` (`"staff"`/`"plain"`, text). `tick` order: classify all stations; if `mode is None` and any station's flag is valid (`read_pause_flag`) → if every station is `"down"`, adopt (`mode`/`since` from the flag, `last_api_check = last_repeat = now`, no message), else clear all flags and set `pending` to the resume message matching the flag's reason, then stop this tick; expired leftover flags are just removed; if `mode` is set and any station is `"up"` → resume (clear flags, `pending = ("plain", RESUME_AZ if mode == "azuracast_down" else RESUME_STREAMS)`); elif `mode is None` and all `"down"` → API check and enter a mode per Global Constraints (write flags, set pending, `last_api_check = last_repeat = now`); elif `mode` set → refresh flags, then the 900 s re-check/repeat rules; finally, if `pending`, send it and clear it on True.
 
 - [ ] **Step 4: Run to verify they pass**
 
