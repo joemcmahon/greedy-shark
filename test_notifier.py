@@ -131,3 +131,18 @@ def test_staff_message_exception_reports_not_delivered():
 
 def test_file_notifier_staff_message_reports_delivered(tmp_path):
     assert FileNotifier(tmp_path / "o.jsonl").send_staff_message("x") is True
+
+
+@pytest.mark.parametrize("status,expected", [(204, True), (200, True), (500, False)])
+def test_send_message_reports_delivery(status, expected):
+    with patch("notifier.requests.post", return_value=Mock(status_code=status, text="")):
+        assert DiscordNotifier("u", "1").send_message("x") is expected
+
+
+def test_send_message_exception_not_delivered():
+    with patch("notifier.requests.post", side_effect=requests.ConnectionError("d")):
+        assert DiscordNotifier("u", "1").send_message("x") is False
+
+
+def test_file_notifier_send_message_delivered(tmp_path):
+    assert FileNotifier(tmp_path / "o").send_message("x") is True

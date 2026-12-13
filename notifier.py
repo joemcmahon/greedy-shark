@@ -9,7 +9,7 @@ POST_TIMEOUT = 10  # seconds; a stalled post must never hang the caller
 
 
 class Notifier(Protocol):
-    def send_message(self, message: str) -> None: ...
+    def send_message(self, message: str) -> bool: ...
     def send_alert(self, reason: str, rms: float | None = None,
                    variance: float | None = None, stderr: str = "") -> None: ...
     def send_staff_message(self, message: str) -> bool: ...
@@ -22,14 +22,17 @@ class DiscordNotifier:
         self.staff_role_id = staff_role_id
         self.prefix = f"[{station_name}] " if station_name else ""
 
-    def send_message(self, message: str) -> None:
+    def send_message(self, message: str) -> bool:
+        """Returns True only if Discord accepted it, so callers can retry."""
         payload = {"content": f"\U0001F988 **{self.prefix}{message}**"}
         try:
             resp = requests.post(self.webhook_url, json=payload, timeout=POST_TIMEOUT)
-            if resp.status_code != 204:
-                logging.warning("Discord message failed: %s", resp.text)
+            if resp.status_code in (200, 204):
+                return True
+            logging.warning("Discord message failed: %s", resp.text)
         except Exception as e:
             logging.error("Error sending Discord message: %s", e)
+        return False
 
     def send_alert(self, reason: str, rms: float | None = None,
                    variance: float | None = None, stderr: str = "") -> None:
@@ -75,8 +78,9 @@ class FileNotifier:
     def __init__(self, path) -> None:
         self.path = str(path)
 
-    def send_message(self, message: str) -> None:
+    def send_message(self, message: str) -> bool:
         self._append({"type": "message", "content": message})
+        return True
 
     def send_alert(self, reason: str, rms: float | None = None,
                    variance: float | None = None, stderr: str = "") -> None:

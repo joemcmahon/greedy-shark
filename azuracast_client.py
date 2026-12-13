@@ -2,6 +2,20 @@ from __future__ import annotations
 import logging
 import requests
 
+HTTP_TIMEOUT = 10  # seconds
+
+
+def azuracast_up(base_url: str, get=requests.get) -> bool:
+    """True only if Azuracast's /api/status answers with online: true."""
+    if not base_url:
+        return False
+    try:
+        resp = get(f"{base_url.rstrip('/')}/api/status", timeout=HTTP_TIMEOUT)
+        return resp.status_code == 200 and resp.json().get("online") is True
+    except Exception as e:
+        logging.warning("Azuracast status check failed: %s", e)
+        return False
+
 
 class AzuracastClient:
     def __init__(self, base_url: str, api_key: str, station_id: str) -> None:
@@ -12,6 +26,19 @@ class AzuracastClient:
 
     def _configured(self) -> bool:
         return bool(self.base_url and self.api_key and self.station_id)
+
+    def station_status(self) -> dict | None:
+        """This station's /status (backend_running, frontend_running, ...), or None."""
+        try:
+            url = f"{self.base_url}/api/station/{self.station_id}/status"
+            resp = requests.get(url, headers=self._headers, timeout=HTTP_TIMEOUT)
+            if resp.status_code != 200:
+                logging.error("Azuracast station status error: %s", resp.status_code)
+                return None
+            return resp.json()
+        except Exception as e:
+            logging.error("Error fetching station status: %s", e)
+            return None
 
     def check_streamer_connected(self) -> tuple[bool, str | None, int | None]:
         if not self._configured():

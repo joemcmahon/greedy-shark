@@ -95,3 +95,32 @@ class TestSuspendAndDisconnect:
         assert put.call_args.args == (
             "https://azuracast.example.com/api/station/my_station/streamer/15",)
         assert put.call_args.kwargs["json"] == {"is_active": False, "reactivate_at": None}
+
+
+# --- status helpers -----------------------------------------------------------
+
+import pytest
+import requests
+from unittest.mock import Mock
+
+
+def test_station_status_ok():
+    resp = Mock(status_code=200, json=lambda: {"backend_running": True, "frontend_running": False})
+    with patch("azuracast_client.requests.get", return_value=resp) as get:
+        assert AzuracastClient("http://az", "k", "radiospiral").station_status() == {"backend_running": True, "frontend_running": False}
+    assert get.call_args.args[0] == "http://az/api/station/radiospiral/status"
+    assert get.call_args.kwargs["timeout"] == 10
+    assert get.call_args.kwargs["headers"] == {"X-API-Key": "k"}
+
+
+@pytest.mark.parametrize("side_effect,status", [(None, 500), (requests.Timeout("t"), None)])
+def test_station_status_failure_is_none(side_effect, status):
+    resp = Mock(status_code=status, text="err")
+    with patch("azuracast_client.requests.get", return_value=resp, side_effect=side_effect):
+        assert AzuracastClient("http://az", "k", "radiospiral").station_status() is None
+
+
+def test_azuracast_up_lives_in_client():
+    from azuracast_client import azuracast_up
+    ok = Mock(status_code=200, json=lambda: {"online": True})
+    assert azuracast_up("http://az", get=lambda *a, **k: ok) is True

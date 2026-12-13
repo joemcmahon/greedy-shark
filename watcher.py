@@ -27,6 +27,7 @@ from typing import Callable, Mapping, Protocol
 
 import requests
 
+from azuracast_client import azuracast_up  # noqa: F401  (re-exported)
 from heartbeat import touch_heartbeat
 
 HTTP_TIMEOUT = 10  # seconds
@@ -89,18 +90,6 @@ class CrashTracker:
 
     def forget(self, key: str) -> None:
         self._crashes.pop(key, None)
-
-
-def azuracast_up(base_url: str, get=requests.get) -> bool:
-    """True only if Azuracast's /api/status answers with online: true."""
-    if not base_url:
-        return False
-    try:
-        resp = get(f"{base_url.rstrip('/')}/api/status", timeout=HTTP_TIMEOUT)
-        return resp.status_code == 200 and resp.json().get("online") is True
-    except Exception as e:
-        logging.warning("Azuracast status check failed: %s", e)
-        return False
 
 
 def crash_message(n: int, name: str, line: str) -> str:
