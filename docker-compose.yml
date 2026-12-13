@@ -89,6 +89,7 @@ services:
       WATCHER_PROJECT: ${COMPOSE_PROJECT_NAME}
     volumes:
       - ./state:/state
+      - ./stations.json:/app/stations.json:ro
       - /var/run/docker.sock:/var/run/docker.sock
     healthcheck:
       test: ["CMD", "python", "-c", "import os, time; p = '/state/.watcher_heartbeat'; exit(0 if os.path.exists(p) and os.path.getmtime(p) > time.time() - 120 else 1)"]

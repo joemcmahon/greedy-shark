@@ -27,6 +27,7 @@ from typing import Callable, Mapping, Protocol
 
 import requests
 
+from azuracast_client import azuracast_up  # noqa: F401  (re-exported)
 from heartbeat import touch_heartbeat
 
 HTTP_TIMEOUT = 10  # seconds
@@ -91,18 +92,6 @@ class CrashTracker:
         self._crashes.pop(key, None)
 
 
-def azuracast_up(base_url: str, get=requests.get) -> bool:
-    """True only if Azuracast's /api/status answers with online: true."""
-    if not base_url:
-        return False
-    try:
-        resp = get(f"{base_url.rstrip('/')}/api/status", timeout=HTTP_TIMEOUT)
-        return resp.status_code == 200 and resp.json().get("online") is True
-    except Exception as e:
-        logging.warning("Azuracast status check failed: %s", e)
-        return False
-
-
 def crash_message(n: int, name: str, line: str) -> str:
     return (f"The Shark has crashed {n} times, someone needs to go look at it.\n"
             f"Container: `{name}`\n"
@@ -113,7 +102,8 @@ class Watcher:
     def __init__(self, docker: DockerPort, notifier,
                  azuracast_check: Callable[[], bool], env: Mapping[str, str],
                  heartbeat_path: str | None, limit: int = 5,
-                 window: float = 1800) -> None:
+                 window: float = 1800, outage=None) -> None:
+        self.outage = outage  # OutageWatch, or None when stations.json is unusable
         self.docker = docker
         self.notifier = notifier
         self.azuracast_check = azuracast_check
@@ -124,6 +114,14 @@ class Watcher:
         self.baseline: dict[str, int] = {}
 
     def tick(self, now: float) -> None:
+        self._crash_tick(now)
+        if self.outage is not None:
+            try:
+                self.outage.tick(now)  # needs only state files and HTTP, not Docker
+            except Exception as e:
+                logging.error("Outage handling failed this tick: %s", e)
+
+    def _crash_tick(self, now: float) -> None:
         try:
             containers = self.docker.list_containers()
         except Exception as e:
@@ -239,10 +237,25 @@ def main() -> None:
         notifier = DiscordNotifier(env["DISCORD_WEBHOOK_URL"], env.get("STAFF_ROLE_ID", ""))
     port = DockerSDKPort(docker.from_env(timeout=HTTP_TIMEOUT), env["WATCHER_PROJECT"])
     base_url = env.get("AZURACAST_BASE_URL", "")
+    outage = None
+    try:
+        from azuracast_client import AzuracastClient
+        from outage import OutageWatch
+        from station import StationConfigError, load_stations
+        stations = load_stations(env.get("STATIONS_FILE", "stations.json"))
+        key = env.get("AZURACAST_API_KEY", "")
+        outage = OutageWatch(
+            stations, notifier, lambda: azuracast_up(base_url),
+            lambda st: AzuracastClient(base_url, key, st.azuracast_station_id).station_status())
+        logging.info("Outage handling on for: %s", ", ".join(st.name for st in stations))
+    except (StationConfigError, OSError) as e:
+        # Crash watching must not depend on stations.json.
+        logging.error("Outage handling off: cannot load stations: %s", e)
     watcher = Watcher(port, notifier, lambda: azuracast_up(base_url), env,
                       env.get(HEARTBEAT_ENV) or None,
                       limit=int(env.get("CRASH_LIMIT", "5")),
-                      window=float(env.get("CRASH_WINDOW_SECONDS", "1800")))
+                      window=float(env.get("CRASH_WINDOW_SECONDS", "1800")),
+                      outage=outage)
 
     try:
         names = ", ".join(c.name for c in port.list_containers()) or "(none yet)"

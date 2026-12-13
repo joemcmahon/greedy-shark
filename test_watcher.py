@@ -370,3 +370,39 @@ def test_sdk_port_stop_uses_timeout():
 ])
 def test_main_config_error(env, expected):
     assert main_config_error(env) == expected
+
+
+# --- outage handling hook -----------------------------------------------------
+
+def test_tick_drives_outage_watch():
+    outage = Mock()
+    w = make_watcher(FakeDocker([bot()]))
+    w.outage = outage
+    w.tick(5)
+    outage.tick.assert_called_once_with(5)
+
+
+def test_outage_error_does_not_break_tick(tmp_path):
+    outage = Mock(); outage.tick.side_effect = RuntimeError("x")
+    hb = tmp_path / "hb"
+    w = make_watcher(FakeDocker([bot()]), heartbeat_path=str(hb))
+    w.outage = outage
+    w.tick(5)                 # must not raise
+    assert hb.exists()
+
+
+def test_outage_runs_even_when_docker_unreachable():
+    outage = Mock()
+    d = FakeDocker([bot()])
+    d.list_containers = Mock(side_effect=RuntimeError("socket gone"))
+    w = make_watcher(d)
+    w.outage = outage
+    w.tick(5)
+    outage.tick.assert_called_once_with(5)
+
+
+def test_watcher_constructor_accepts_outage():
+    outage = Mock()
+    w = Watcher(FakeDocker([bot()]), FileNotifier(__import__("tempfile").mkdtemp() + "/o"),
+                lambda: True, {}, None, outage=outage)
+    assert w.outage is outage

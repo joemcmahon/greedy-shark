@@ -14,8 +14,8 @@ from dotenv import load_dotenv
 from enum import Enum
 from datetime import datetime
 
-from azuracast_client import AzuracastClient
-from notifier import DiscordNotifier, Notifier
+from azuracast_client import AzuracastClient, azuracast_up
+from notifier import DiscordNotifier, Notifier, PausableNotifier
 from station import state_paths
 
 def parse_bool_env(value, default=True):
@@ -267,8 +267,15 @@ STREAMER_REPEAT_INTERVAL = 2  # repeat staff alert every 2 checks after suspend 
 class MonitorContext:
     """Holds the state machine context and injectable dependencies."""
     def __init__(self, notifier: Notifier, azuracast: AzuracastClient,
-                 sample_fn, streamers_enabled: bool = True) -> None:
+                 sample_fn, streamers_enabled: bool = True, api_check=None) -> None:
         self.streamers_enabled = streamers_enabled
+        # Called once per unreachable-only silent run (see decide_alert_offset);
+        # None means "assume Azuracast is up" (no hold).
+        self.api_check = api_check
+        self.consecutive_unreachable_checks = 0
+        self.stream_reachable = None
+        self.alert_offset = 0
+        self.offset_decided = False
         self.notifier = notifier
         self.azuracast = azuracast
         self.sample_fn = sample_fn
@@ -280,7 +287,14 @@ class MonitorContext:
 
     def reset_counters(self):
         self.consecutive_silent_checks = 0
+        self.consecutive_unreachable_checks = 0
+        self.alert_offset = 0
+        self.offset_decided = False
         self.warning_sent = False
+
+    def schedule_checks(self) -> int:
+        """The silent-check count the alert schedule runs on (held runs lag by one)."""
+        return self.consecutive_silent_checks - self.alert_offset
 
     def clear_streamer_info(self):
         self.streamer_id = None
@@ -356,10 +370,11 @@ def handle_state_transition(ctx, new_state, streamer_name=None, streamer_id=None
 
 def handle_no_streamer_silence(ctx):
     """Handle silence detection when no streamer is connected."""
-    checks = ctx.consecutive_silent_checks
+    checks = ctx.schedule_checks()
     if (checks >= SILENCE_ALERT_LEVEL
             and (checks - SILENCE_ALERT_LEVEL) % NO_STREAMER_REPEAT_INTERVAL == 0):
-        ctx.notifier.send_alert(f"🚨 **Stream silent for {checks} minutes!** (No streamer connected)")
+        ctx.notifier.send_alert(f"🚨 **Stream silent for {ctx.consecutive_silent_checks} minutes!** "
+                                f"(No streamer connected)")
 
 
 def shark_command_hint(ctx):
@@ -371,22 +386,23 @@ def shark_command_hint(ctx):
 
 def handle_streamer_active_silence(ctx):
     """Handle silence detection when a streamer is actively connected."""
-    checks = ctx.consecutive_silent_checks
+    checks = ctx.schedule_checks()
+    minutes = ctx.consecutive_silent_checks
     if checks == STREAMER_DETECT_THRESHOLD:
         ctx.notifier.send_alert(
             f"🔇 **Silence detected** - Streamer '{ctx.streamer_name}' has been silent "
-            f"for {STREAMER_DETECT_THRESHOLD} minutes.")
+            f"for {minutes} minutes.")
     elif checks == STREAMER_WARNING_THRESHOLD and not ctx.warning_sent:
         ctx.notifier.send_alert(
             f"⚠️ **Action may be needed soon** - Streamer '{ctx.streamer_name}' has been silent "
-            f"for {STREAMER_WARNING_THRESHOLD} minutes. Use {shark_command_hint(ctx)} "
+            f"for {minutes} minutes. Use {shark_command_hint(ctx)} "
             f"to suspend if needed.")
         ctx.warning_sent = True
     elif (checks >= STREAMER_URGENT_THRESHOLD
           and (checks - STREAMER_URGENT_THRESHOLD) % STREAMER_REPEAT_INTERVAL == 0):
         ctx.notifier.send_alert(
             f"🚨 **Staff action required** - Streamer '{ctx.streamer_name}' has been silent "
-            f"for {checks} minutes. Use {shark_command_hint(ctx)} to suspend.")
+            f"for {minutes} minutes. Use {shark_command_hint(ctx)} to suspend.")
 
 
 def handle_grace_period_silence(ctx):
@@ -413,12 +429,41 @@ def save_monitor_state(ctx, path=None):
             "consecutive_silent_checks": ctx.consecutive_silent_checks,
             "streamer_name": ctx.streamer_name or "",
             "streamer_id": ctx.streamer_id,
+            "stream_reachable": ctx.stream_reachable,
+            "consecutive_unreachable_checks": ctx.consecutive_unreachable_checks,
             "timestamp": time.time()
         }
         with open(path, 'w') as f:
             json.dump(state_data, f)
     except Exception as e:
         logging.error(f"Error saving monitor state: {e}")
+
+
+def decide_alert_offset(ctx):
+    """Once per silent run: hold alerts one check if the stream and Azuracast are both down.
+
+    Only for runs made entirely of unreachable checks, decided when the first
+    alert would be due. The hold gives the watcher time to raise the pause flag
+    before any per-station alert; when Azuracast is up there is no hold.
+    """
+    if ctx.offset_decided or ctx.consecutive_silent_checks == 0:
+        return
+    if ctx.consecutive_unreachable_checks != ctx.consecutive_silent_checks:
+        ctx.offset_decided = True  # a silent-but-reachable check: today's schedule
+        return
+    if ctx.consecutive_silent_checks < SILENCE_ALERT_LEVEL:
+        return
+    up = True
+    if ctx.api_check is not None:
+        try:
+            up = bool(ctx.api_check())
+        except Exception as e:
+            logging.warning(f"Azuracast status check failed: {e}")
+            up = False
+    ctx.alert_offset = 0 if up else 1
+    ctx.offset_decided = True
+    if not up:
+        logging.warning("Stream and Azuracast both unreachable; holding the first alert one check")
 
 
 def run_check(ctx):
@@ -444,6 +489,8 @@ def run_check(ctx):
     wav_bytes = ctx.sample_fn(STREAM_URL, SAMPLE_DURATION)
 
     if wav_bytes:
+        ctx.stream_reachable = True
+        ctx.consecutive_unreachable_checks = 0
         is_active, alert_info = analyze_audio(wav_bytes)
         if is_active:
             logging.info("✅ Stream is active and broadcasting.")
@@ -455,9 +502,12 @@ def run_check(ctx):
             logging.warning(f"⚠️ Stream appears silent or inactive: {reason} "
                             f"({ctx.consecutive_silent_checks} checks)")
     else:
+        ctx.stream_reachable = False
+        ctx.consecutive_unreachable_checks += 1
         ctx.consecutive_silent_checks += 1
         logging.error(f"❌ Failed to retrieve audio sample. ({ctx.consecutive_silent_checks} checks)")
 
+    decide_alert_offset(ctx)
     handle_silence_by_state(ctx)
     save_monitor_state(ctx)
 
@@ -473,10 +523,14 @@ def check_required_config(webhook_url) -> None:
 def monitor_loop():
     check_required_config(DISCORD_WEBHOOK_URL)
     ensure_state_dir()
-    notifier = DiscordNotifier(DISCORD_WEBHOOK_URL, STAFF_ROLE_ID, station_name=STATION_NAME)
+    # Silent while the watcher's pause flag is up (Azuracast outage handling).
+    notifier = PausableNotifier(
+        DiscordNotifier(DISCORD_WEBHOOK_URL, STAFF_ROLE_ID, station_name=STATION_NAME),
+        _PATHS.alerts_paused)
     client = AzuracastClient(AZURACAST_BASE_URL, AZURACAST_API_KEY, AZURACAST_STATION_ID)
     ctx = MonitorContext(notifier=notifier, azuracast=client, sample_fn=grab_audio_sample,
-                         streamers_enabled=STREAMERS_ENABLED)
+                         streamers_enabled=STREAMERS_ENABLED,
+                         api_check=lambda: azuracast_up(AZURACAST_BASE_URL or ""))
 
     atexit.register(lambda: notifier.send_message("Monitor has exited"))
     signal.signal(signal.SIGINT, kill_handler)

@@ -9,12 +9,14 @@ from typing import NamedTuple
 GRACE_FILENAME = ".grace_period_until"
 SUSPENDED_FILENAME = ".auto_suspended_streamers"
 STATE_FILENAME = ".monitor_state"
+ALERTS_PAUSED_FILENAME = ".alerts_paused"
 
 
 class StatePaths(NamedTuple):
     grace: str
     suspended: str
     monitor_state: str
+    alerts_paused: str
 
 
 def state_paths(state_dir: str) -> StatePaths:
@@ -22,6 +24,7 @@ def state_paths(state_dir: str) -> StatePaths:
         os.path.join(state_dir, GRACE_FILENAME),
         os.path.join(state_dir, SUSPENDED_FILENAME),
         os.path.join(state_dir, STATE_FILENAME),
+        os.path.join(state_dir, ALERTS_PAUSED_FILENAME),
     )
 
 

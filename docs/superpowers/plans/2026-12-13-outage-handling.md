@@ -24,7 +24,9 @@
 - Delivery: a message is pending until its send returns True; retry every tick. A new message for the same episode replaces the pending one; on resume, a pending outage message is dropped and only the resume message is sent.
 - Monitor hold: on a check where the stream was unreachable, the run so far is unreachable-only (`consecutive_unreachable_checks == consecutive_silent_checks`), and the count reaches the first alert threshold (2), the monitor calls `/api/status` once for that run; if it is down, every alert in that run is scheduled one check later (`alert_offset = 1`). Otherwise today's schedule. Alert texts report real elapsed minutes.
 - `rstest` is never in `stations.json`; the watcher handles exactly the stations listed there.
-- Outage state survives a watcher restart through the flag files: on any tick with no outage in memory, leftover valid flags are either adopted (every station still down: restore `mode` from the flag's `reason` and `since`, post nothing) or cleared (any station up, or not all down: clear every flag and send the matching resume message once). Never re-post an outage message after a restart, and never leave a flag up while a stream answers.
+- Outage state survives a watcher restart through the flag files: on any tick with no outage in memory, leftover valid flags are cleared with the matching resume message only when some station is up; adopted (restore `mode`/`since`, post nothing) when every station is down; and otherwise (stations unknown, e.g. monitors just restarted) left alone until a later tick decides — they expire on their own. (Revised in final review: the earlier "not all down → clear" rule sent a false "back" message and a second outage message after a reboot or deploy mid-outage.)
+- Entering the Azuracast-down mode needs two failed `/api/status` probes on consecutive ticks while every station is down, so one API blip can't mute a stream-only outage's alerts for 15 minutes. (Added in final review.)
+- A station status that isn't a JSON object counts as "status unavailable". (Added in final review.)
 - Tests: `python -m pytest -v` from the repo root.
 
 ## Review Focus
