@@ -54,7 +54,7 @@ def _running(flag) -> str:
 def all_down_message(statuses: list[tuple[str, dict | None]]) -> str:
     lines = [ALL_DOWN_HEADER]
     for name, status in statuses:
-        if status is None:
+        if not isinstance(status, dict):
             lines.append(f"`{name}`: status unavailable")
         else:
             lines.append(f"`{name}`: stream server {_running(status.get('frontend_running'))}, "
@@ -74,6 +74,7 @@ class OutageWatch:
         self.last_api_check = 0.0
         self.last_repeat = 0.0
         self.pending: tuple[str, str] | None = None   # ("staff" | "plain", text)
+        self.failed_probes = 0   # consecutive failed /api/status probes while all down
 
     # --- helpers ---------------------------------------------------------------
 
@@ -128,11 +129,21 @@ class OutageWatch:
         all_down = bool(conds) and all(c == "down" for c in conds)
 
         if self.mode is None:
-            if not self._handle_leftover_flags(now, all_down) and all_down:
-                if not self._api_up():
-                    self._enter(AZURACAST_DOWN, now)
-                elif len(self.stations) >= 2:
+            if self._handle_leftover_flags(now, all_down, "up" in conds):
+                pass
+            elif not all_down:
+                self.failed_probes = 0
+            elif self._api_up():
+                self.failed_probes = 0
+                if len(self.stations) >= 2:
                     self._enter(ALL_STATIONS_DOWN, now)
+            else:
+                # Two failed probes in a row (one tick apart): one blip must not
+                # declare Azuracast down and mute a stream-only outage's alerts.
+                self.failed_probes += 1
+                if self.failed_probes >= 2:
+                    self.failed_probes = 0
+                    self._enter(AZURACAST_DOWN, now)
             self._deliver()
             return
 
@@ -152,8 +163,14 @@ class OutageWatch:
                 self.pending = ("staff", self._all_down_text())
         self._deliver()
 
-    def _handle_leftover_flags(self, now: float, all_down: bool) -> bool:
-        """After a restart: adopt or clear flags a previous watcher left. True if any."""
+    def _handle_leftover_flags(self, now: float, all_down: bool, any_up: bool) -> bool:
+        """After a restart: adopt or clear flags a previous watcher left. True if any.
+
+        Clear (and say "resumed") only on evidence a stream answers; adopt when
+        every station is down; otherwise (stations unknown, e.g. monitors just
+        restarted) leave the flags and decide on a later tick -- they expire on
+        their own if nobody renews them.
+        """
         valid = None
         for st in self.stations:
             path = st.paths.alerts_paused
@@ -165,12 +182,14 @@ class OutageWatch:
         if not valid:
             return False
         reason = valid.get("reason", AZURACAST_DOWN)
-        if all_down:
+        if any_up:
+            self._resume(reason)
+        elif all_down:
             self.mode = reason
             self.since = float(valid.get("since", now))
             self.last_api_check = self.last_repeat = now
             self._write_flags(now)
             logging.info("Adopted an outage in progress (%s)", reason)
         else:
-            self._resume(reason)
+            logging.info("Leftover pause flags; stations not reporting yet, waiting")
         return True

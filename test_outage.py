@@ -106,6 +106,7 @@ def test_single_station_azuracast_down(tmp_path):
     [st] = make_stations(tmp_path)
     down(st)
     w, n = make_watch(tmp_path, [st], api=False)
+    w.tick(T0 - 30)   # first failed probe (two in a row needed)
     w.tick(T0)
     assert w.mode == "azuracast_down"
     assert flag(st)["reason"] == "azuracast_down"
@@ -164,6 +165,7 @@ def test_api_check_error_counts_as_down(tmp_path):
     [st] = make_stations(tmp_path)
     down(st)
     w, _ = make_watch(tmp_path, [st], api=RuntimeError("dns"))
+    w.tick(T0 - 30)   # first failed probe (two in a row needed)
     w.tick(T0)
     assert w.mode == "azuracast_down"
 
@@ -174,6 +176,7 @@ def test_flag_refreshed_every_tick(tmp_path):
     [st] = make_stations(tmp_path)
     down(st)
     w, _ = make_watch(tmp_path, [st])
+    w.tick(T0 - 30)   # first failed probe (two in a row needed)
     w.tick(T0)
     first = flag(st)["expires_at"]
     down(st, now=T0 + 30)
@@ -187,20 +190,22 @@ def test_azuracast_recheck_every_900s(tmp_path):
     w, _ = make_watch(tmp_path, [st])
     api = Mock(return_value=False)
     w.api_check = api
+    w.tick(T0 - 30)   # first failed probe (two in a row needed)
     w.tick(T0)
     for t in range(30, 900, 30):
         down(st, now=T0 + t)
         w.tick(T0 + t)
-    assert api.call_count == 1
+    assert api.call_count == 2          # the two entry probes
     down(st, now=T0 + 900)
     w.tick(T0 + 900)
-    assert api.call_count == 2
+    assert api.call_count == 3
 
 
 def test_azuracast_back_single_station_resumes(tmp_path):
     [st] = make_stations(tmp_path)
     down(st)
     w, n = make_watch(tmp_path, [st])
+    w.tick(T0 - 30)   # first failed probe (two in a row needed)
     w.tick(T0)
     w.api_state["api"] = True
     down(st, now=T0 + 900)
@@ -258,6 +263,7 @@ def test_resume_after_azuracast_down_says_azuracast_back(tmp_path):
     [st] = make_stations(tmp_path)
     down(st)
     w, n = make_watch(tmp_path, [st])
+    w.tick(T0 - 30)   # first failed probe (two in a row needed)
     w.tick(T0)
     up(st, now=T0 + 30)
     w.tick(T0 + 30)
@@ -271,6 +277,7 @@ def test_undelivered_message_retried_each_tick(tmp_path):
     down(st)
     w, n = make_watch(tmp_path, [st])
     n.down = True
+    w.tick(T0 - 30)   # first failed probe (two in a row needed)
     w.tick(T0)
     assert n.get_records() == []
     assert w.mode == "azuracast_down" and flag(st) is not None   # flag goes up regardless
@@ -288,6 +295,7 @@ def test_resume_drops_undelivered_outage_message(tmp_path):
     down(st)
     w, n = make_watch(tmp_path, [st])
     n.down = True
+    w.tick(T0 - 30)   # first failed probe (two in a row needed)
     w.tick(T0)
     up(st, now=T0 + 30)
     w.tick(T0 + 30)
@@ -350,3 +358,56 @@ def test_expired_leftover_flag_ignored(tmp_path):
     w.tick(T0)
     assert n.get_records() == []
     assert not (tmp_path / "radiospiral" / ".alerts_paused").exists()
+
+
+# --- final-review fixes ---------------------------------------------------------
+
+def test_restart_with_unknown_stations_leaves_flags_and_says_nothing(tmp_path):
+    # Reboot/deploy mid-outage: leftover valid flag, monitor state stale (or only 1 check in).
+    [st] = make_stations(tmp_path)
+    write_pause_flag(st.paths.alerts_paused, "azuracast_down", since=100, now=T0 - 60)
+    down(st, now=T0 - 300)                      # stale -> unknown
+    w, n = make_watch(tmp_path, [st])
+    w.tick(T0)
+    assert n.get_records() == [] and w.mode is None
+    assert flag(st) is not None                 # left alone, still muting
+    down(st, now=T0 + 30)                       # monitor catches up: still down
+    w.tick(T0 + 30)
+    assert w.mode == "azuracast_down" and n.get_records() == []   # adopted, no repost
+
+
+def test_single_api_blip_does_not_enter_azuracast_down(tmp_path):
+    [st] = make_stations(tmp_path)
+    down(st)
+    w, n = make_watch(tmp_path, [st], api=False)
+    w.tick(T0)                                  # first failed probe: wait
+    assert w.mode is None and n.get_records() == [] and flag(st) is None
+    w.api_state["api"] = True
+    down(st, now=T0 + 30)
+    w.tick(T0 + 30)                             # API answers: stream-only outage, 1 station
+    assert w.mode is None and n.get_records() == []
+    w.api_state["api"] = False
+    down(st, now=T0 + 60)
+    w.tick(T0 + 60)                             # a new single failure: still waiting
+    assert w.mode is None
+
+
+def test_two_failed_probes_in_a_row_enter_azuracast_down(tmp_path):
+    [st] = make_stations(tmp_path)
+    down(st)
+    w, n = make_watch(tmp_path, [st], api=False)
+    w.tick(T0)
+    down(st, now=T0 + 30)
+    w.tick(T0 + 30)
+    assert w.mode == "azuracast_down"
+    assert n.get_records() == [{"type": "staff_message", "content": AZ_DOWN}]
+
+
+def test_non_dict_status_is_unavailable_not_silent(tmp_path):
+    sts = make_stations(tmp_path, ("radiospiral", "pulse"))
+    for st in sts:
+        down(st)
+    w, n = make_watch(tmp_path, sts, api=True, statuses={"radiospiral": ["not", "a", "dict"]})
+    w.tick(T0)
+    content = n.get_records()[0]["content"]
+    assert "`radiospiral`: status unavailable" in content
