@@ -1,7 +1,9 @@
 import pytest
 import requests
 from unittest.mock import patch, Mock
-from notifier import FileNotifier, DiscordNotifier
+from notifier import FileNotifier, DiscordNotifier, PausableNotifier
+from pause_flag import write_pause_flag
+import time
 
 
 def test_file_notifier_send_message(tmp_path):
@@ -146,3 +148,27 @@ def test_send_message_exception_not_delivered():
 
 def test_file_notifier_send_message_delivered(tmp_path):
     assert FileNotifier(tmp_path / "o").send_message("x") is True
+
+
+
+def test_paused_notifier_drops_everything(tmp_path):
+    flag = str(tmp_path / ".alerts_paused")
+    write_pause_flag(flag, "azuracast_down", 0, time.time())
+    inner = FileNotifier(tmp_path / "o")
+    n = PausableNotifier(inner, flag)
+    assert n.send_alert("x") is False and n.send_message("y") is False and n.send_staff_message("z") is False
+    assert inner.get_records() == []
+
+
+def test_unpaused_notifier_delegates(tmp_path):
+    inner = FileNotifier(tmp_path / "o")
+    n = PausableNotifier(inner, str(tmp_path / ".alerts_paused"))
+    assert n.send_alert("x") is True and n.send_message("y") is True and n.send_staff_message("z") is True
+    assert [r["type"] for r in inner.get_records()] == ["alert", "message", "staff_message"]
+
+
+def test_expired_flag_does_not_pause(tmp_path):
+    flag = str(tmp_path / ".alerts_paused")
+    write_pause_flag(flag, "azuracast_down", 0, time.time() - 5000)
+    inner = FileNotifier(tmp_path / "o")
+    assert PausableNotifier(inner, flag).send_alert("x") is True

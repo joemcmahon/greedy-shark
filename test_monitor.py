@@ -32,13 +32,15 @@ from monitor_stream import (
 )
 
 
-def make_ctx(notifier=None, azuracast=None, sample_fn=None, streamers_enabled=True):
+def make_ctx(notifier=None, azuracast=None, sample_fn=None, streamers_enabled=True,
+             api_check=None):
     """Build a MonitorContext with sensible test defaults."""
     return MonitorContext(
         notifier=notifier or Mock(),
         azuracast=azuracast or Mock(),
         sample_fn=sample_fn or Mock(return_value=None),
         streamers_enabled=streamers_enabled,
+        api_check=api_check,
     )
 
 
@@ -865,3 +867,123 @@ class TestGraceHandover:
 
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])
+
+
+
+# --- reachability and the Azuracast-down hold ---------------------------------
+
+import json as _json
+
+SILENT = (False, {"reason": "Stream is completely silent (zero amplitude)", "rms": 0.0, "variance": 0.0})
+
+
+def _alerts_after_each_check(ctx, notifier, n):
+    """Run n checks; return the number of alert records after each one."""
+    counts = []
+    for _ in range(n):
+        run_check(ctx)
+        counts.append(len(notifier.get_records()))
+    return counts
+
+
+@patch('monitor_stream.check_grace_period_active', return_value=False)
+def test_unreachable_counts_and_state_file(_grace, tmp_path):
+    state = tmp_path / ".monitor_state"
+    sample = Mock(side_effect=[None, None, b"wav"])
+    ctx = make_ctx(notifier=FileNotifier(tmp_path / "o"), sample_fn=sample, streamers_enabled=False)
+    with patch('monitor_stream.MONITOR_STATE_FILE', str(state)), \
+         patch('monitor_stream.analyze_audio', return_value=(True, None)):
+        run_check(ctx); run_check(ctx)
+        assert ctx.consecutive_unreachable_checks == 2 and ctx.stream_reachable is False
+        saved = _json.loads(state.read_text())
+        assert saved["consecutive_unreachable_checks"] == 2 and saved["stream_reachable"] is False
+        run_check(ctx)
+        assert ctx.consecutive_unreachable_checks == 0 and ctx.stream_reachable is True
+        assert _json.loads(state.read_text())["stream_reachable"] is True
+
+
+@patch('monitor_stream.save_monitor_state')
+@patch('monitor_stream.check_grace_period_active', return_value=False)
+def test_api_up_alerts_on_todays_schedule(_grace, _save, tmp_path):
+    n = FileNotifier(tmp_path / "o")
+    ctx = make_ctx(notifier=n, sample_fn=Mock(return_value=None), streamers_enabled=False,
+                   api_check=lambda: True)
+    assert _alerts_after_each_check(ctx, n, 4) == [0, 1, 1, 2]
+
+
+@patch('monitor_stream.save_monitor_state')
+@patch('monitor_stream.check_grace_period_active', return_value=False)
+def test_api_down_holds_one_check(_grace, _save, tmp_path):
+    n = FileNotifier(tmp_path / "o")
+    ctx = make_ctx(notifier=n, sample_fn=Mock(return_value=None), streamers_enabled=False,
+                   api_check=lambda: False)
+    assert _alerts_after_each_check(ctx, n, 5) == [0, 0, 1, 1, 2]
+    assert "Stream silent for 3 minutes" in n.get_records()[0]["reason"]
+
+
+@patch('monitor_stream.save_monitor_state')
+@patch('monitor_stream.check_grace_period_active', return_value=False)
+def test_api_probe_error_holds(_grace, _save, tmp_path):
+    def boom():
+        raise RuntimeError("dns failure")
+    n = FileNotifier(tmp_path / "o")
+    ctx = make_ctx(notifier=n, sample_fn=Mock(return_value=None), streamers_enabled=False,
+                   api_check=boom)
+    assert _alerts_after_each_check(ctx, n, 3) == [0, 0, 1]
+
+
+@patch('monitor_stream.save_monitor_state')
+@patch('monitor_stream.check_grace_period_active', return_value=False)
+def test_api_probed_once_per_run(_grace, _save, tmp_path):
+    api = Mock(return_value=False)
+    ctx = make_ctx(notifier=FileNotifier(tmp_path / "o"), sample_fn=Mock(return_value=None),
+                   streamers_enabled=False, api_check=api)
+    for _ in range(6):
+        run_check(ctx)
+    api.assert_called_once()
+
+
+@patch('monitor_stream.save_monitor_state')
+@patch('monitor_stream.check_grace_period_active', return_value=False)
+@patch('monitor_stream.analyze_audio', return_value=SILENT)
+def test_silent_but_reachable_never_probes(_an, _grace, _save, tmp_path):
+    api = Mock(return_value=False)
+    n = FileNotifier(tmp_path / "o")
+    ctx = make_ctx(notifier=n, sample_fn=Mock(return_value=b"wav"), streamers_enabled=False,
+                   api_check=api)
+    assert _alerts_after_each_check(ctx, n, 2) == [0, 1]
+    api.assert_not_called()
+
+
+@patch('monitor_stream.save_monitor_state')
+@patch('monitor_stream.check_grace_period_active', return_value=False)
+@patch('monitor_stream.analyze_audio', return_value=SILENT)
+def test_mixed_run_uses_todays_schedule(_an, _grace, _save, tmp_path):
+    api = Mock(return_value=False)
+    n = FileNotifier(tmp_path / "o")
+    ctx = make_ctx(notifier=n, sample_fn=Mock(side_effect=[b"wav", None]), streamers_enabled=False,
+                   api_check=api)
+    assert _alerts_after_each_check(ctx, n, 2) == [0, 1]
+    api.assert_not_called()
+
+
+@patch('monitor_stream.save_monitor_state')
+@patch('monitor_stream.check_grace_period_active', return_value=False)
+def test_no_api_check_means_no_hold(_grace, _save, tmp_path):
+    n = FileNotifier(tmp_path / "o")
+    ctx = make_ctx(notifier=n, sample_fn=Mock(return_value=None), streamers_enabled=False)
+    assert _alerts_after_each_check(ctx, n, 2) == [0, 1]
+
+
+@patch('monitor_stream.save_monitor_state')
+@patch('monitor_stream.check_grace_period_active', return_value=False)
+def test_hold_resets_after_audio_returns(_grace, _save, tmp_path):
+    n = FileNotifier(tmp_path / "o")
+    api = Mock(return_value=False)
+    with patch('monitor_stream.analyze_audio', return_value=(True, None)):
+        ctx = make_ctx(notifier=n, sample_fn=Mock(side_effect=[None, None, None, b"wav", None, None]),
+                       streamers_enabled=False, api_check=api)
+        _alerts_after_each_check(ctx, n, 4)      # held run, then audio is back
+        assert ctx.alert_offset == 0 and ctx.offset_decided is False
+        _alerts_after_each_check(ctx, n, 2)      # a new run probes again
+    assert api.call_count == 2
