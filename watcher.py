@@ -35,8 +35,12 @@ MAX_LINE = 300     # characters of the error line to post
 
 # Environment variables that are never secrets (and would garble the line).
 REDACT_ALLOWLIST = frozenset({"PATH", "HOME", "HOSTNAME", "LANG", "TERM", "PWD",
-                              "SHLVL", "GPG_KEY"})
+                              "SHLVL", "GPG_KEY", "STATIONS_FILE", "STATION_NAME",
+                              "STATE_DIR"})
+REDACT_ALLOW_PREFIXES = ("PYTHON", "WATCHER_", "CRASH_")
 REDACT_MIN_LEN = 8
+# Names that hold secrets: redacted whatever their length.
+SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASS|WEBHOOK", re.IGNORECASE)
 WEBHOOK_PATH = re.compile(r"/webhooks/\d+/[\w.-]+")  # also /api/v10/webhooks/...
 
 
@@ -55,9 +59,12 @@ class DockerPort(Protocol):
 
 def redact(text: str, env: Mapping[str, str]) -> str:
     """Replace environment values that could be secrets, and webhook paths."""
-    secrets = {v for k, v in env.items()
-               if v and len(v) >= REDACT_MIN_LEN
-               and k not in REDACT_ALLOWLIST and not k.startswith("PYTHON")}
+    secrets = set()
+    for k, v in env.items():
+        if not v or k in REDACT_ALLOWLIST or k.startswith(REDACT_ALLOW_PREFIXES):
+            continue
+        if SECRET_NAME.search(k) or len(v) >= REDACT_MIN_LEN:
+            secrets.add(v)
     variants = set()
     for v in secrets:
         variants.add(v)
@@ -114,7 +121,10 @@ class Watcher:
         self.baseline: dict[str, int] = {}
 
     def tick(self, now: float) -> None:
-        self._crash_tick(now)
+        try:
+            self._crash_tick(now)
+        except Exception as e:
+            logging.error("Crash watching failed this tick: %s", e)
         if self.outage is not None:
             try:
                 self.outage.tick(now)  # needs only state files and HTTP, not Docker
@@ -169,6 +179,7 @@ class Watcher:
             logging.error("Could not read logs of %s: %s", c.name, e)
             line = ""
         line = redact(line, self.env)[:MAX_LINE] if line.strip() else "(logs unavailable)"
+        line = line.replace("```", "\'\'\'")  # can't close the message's code block
         if not self.notifier.send_staff_message(crash_message(n, c.name, line)):
             logging.error("Crash message for %s not delivered; not stopping it yet", c.name)
             return

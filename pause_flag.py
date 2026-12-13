@@ -43,10 +43,13 @@ def read_pause_flag(path: str, now: float) -> dict | None:
     return None
 
 
-def clear_pause_flag(path: str) -> None:
+def clear_pause_flag(path: str) -> bool:
+    """Remove the flag. True if it is gone afterwards."""
     try:
         os.unlink(path)
     except FileNotFoundError:
         pass
     except OSError as e:
         logging.error("Could not clear pause flag %s: %s", path, e)
+        return False
+    return True

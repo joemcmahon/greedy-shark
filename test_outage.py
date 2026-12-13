@@ -411,3 +411,87 @@ def test_non_dict_status_is_unavailable_not_silent(tmp_path):
     w.tick(T0)
     content = n.get_records()[0]["content"]
     assert "`radiospiral`: status unavailable" in content
+
+
+# --- deferred minors ------------------------------------------------------------
+
+def test_all_down_repeat_rechecks_api_and_switches(tmp_path):
+    sts = make_stations(tmp_path, ("radiospiral", "pulse"))
+    for st in sts:
+        down(st)
+    w, n = make_watch(tmp_path, sts, api=True)
+    w.tick(T0)
+    assert w.mode == "all_stations_down"
+    w.api_state["api"] = False
+    for st in sts:
+        down(st, now=T0 + 900)
+    w.tick(T0 + 900)                           # first failed probe at the repeat: wait
+    assert w.mode == "all_stations_down"
+    for st in sts:
+        down(st, now=T0 + 930)
+    w.tick(T0 + 930)                           # second in a row: Azuracast itself is down
+    assert w.mode == "azuracast_down"
+    assert n.get_records()[-1] == {"type": "staff_message", "content": AZ_DOWN}
+    assert all(flag(st, T0 + 930)["reason"] == "azuracast_down" for st in sts)
+
+
+def test_all_down_repeat_single_blip_still_repeats(tmp_path):
+    sts = make_stations(tmp_path, ("radiospiral", "pulse"))
+    for st in sts:
+        down(st)
+    w, n = make_watch(tmp_path, sts, api=True)
+    w.tick(T0)
+    w.api_state["api"] = False
+    for st in sts:
+        down(st, now=T0 + 900)
+    w.tick(T0 + 900)
+    w.api_state["api"] = True
+    for st in sts:
+        down(st, now=T0 + 930)
+    w.tick(T0 + 930)
+    assert w.mode == "all_stations_down"
+    assert n.get_records()[-1]["content"].startswith(ALL_DOWN_HEADER)
+    assert len(n.get_records()) == 2           # the entry message + one repeat
+
+
+def test_failed_flag_clear_does_not_repeat_resume(tmp_path, monkeypatch):
+    import outage as outage_mod
+    [st] = make_stations(tmp_path)
+    down(st)
+    w, n = make_watch(tmp_path, [st])
+    w.tick(T0 - 30); w.tick(T0)
+    monkeypatch.setattr(outage_mod, "clear_pause_flag", lambda path: False)   # unlink keeps failing
+    for i in range(1, 5):
+        up(st, now=T0 + 30 * i)
+        w.tick(T0 + 30 * i)
+    resumes = [r for r in n.get_records() if r["type"] == "message"]
+    assert resumes == [{"type": "message", "content": RESUME_AZ}]
+
+
+def test_garbage_reason_adopted_as_azuracast_down(tmp_path):
+    [st] = make_stations(tmp_path)
+    with open(st.paths.alerts_paused, "w") as f:
+        json.dump({"reason": "weird", "since": 100, "expires_at": T0 + 600}, f)
+    down(st)
+    w, _ = make_watch(tmp_path, [st])
+    w.tick(T0)
+    assert w.mode == "azuracast_down"
+
+
+def test_resume_resets_half_counted_probe(tmp_path):
+    sts = make_stations(tmp_path, ("radiospiral", "pulse"))
+    for st in sts:
+        down(st)
+    w, n = make_watch(tmp_path, sts, api=True)
+    w.tick(T0)
+    w.api_state["api"] = False
+    for st in sts:
+        down(st, now=T0 + 900)
+    w.tick(T0 + 900)                           # one failed probe counted
+    up(sts[0], now=T0 + 930)
+    w.tick(T0 + 930)                           # streams back: resume
+    assert w.mode is None
+    for st in sts:
+        down(st, now=T0 + 960)
+    w.tick(T0 + 960)                           # down again, one blip: not Azuracast-down
+    assert w.mode is None
