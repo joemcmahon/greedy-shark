@@ -13,6 +13,8 @@ from watcher import (
     crash_message,
     is_crash_exit,
     redact,
+    DockerSDKPort,
+    main_config_error,
 )
 
 
@@ -287,3 +289,39 @@ def test_azuracast_up_variants():
 
 def test_azuracast_up_without_base_url_is_false():
     assert azuracast_up("", get=Mock()) is False
+
+
+# --- Docker adapter -----------------------------------------------------------
+
+def test_sdk_port_excludes_self_and_filters_by_project():
+    state = {"FinishedAt": "2026-12-13T16:00:00Z", "ExitCode": 1, "OOMKilled": False}
+    bot = Mock(id="b1", labels={"com.docker.compose.service": "bot"}, attrs={"State": state}); bot.name = "greedy-shark-bot-1"
+    selfc = Mock(id="w1", labels={"com.docker.compose.service": "watcher"}, attrs={"State": state}); selfc.name = "greedy-shark-watcher-1"
+    client = Mock(); client.containers.list.return_value = [bot, selfc]
+    port = DockerSDKPort(client, project="greedy-shark")
+    assert port.list_containers() == [ContainerInfo("b1", "greedy-shark-bot-1", "2026-12-13T16:00:00Z", 1, False)]
+    client.containers.list.assert_called_with(all=True, filters={"label": "com.docker.compose.project=greedy-shark"})
+
+
+def test_sdk_port_last_log_line():
+    c = Mock(); c.logs.return_value = b"starting\nERROR: boom\n\n"
+    client = Mock(); client.containers.get.side_effect = lambda i: c
+    assert DockerSDKPort(client, project="p").last_log_line("x") == "ERROR: boom"
+
+
+def test_sdk_port_stop_uses_timeout():
+    c = Mock()
+    client = Mock(); client.containers.get.return_value = c
+    DockerSDKPort(client, project="p").stop("x")
+    c.stop.assert_called_once_with(timeout=10)
+
+
+@pytest.mark.parametrize("env,expected", [
+    ({}, "WATCHER_PROJECT"),
+    ({"WATCHER_PROJECT": "  "}, "WATCHER_PROJECT"),
+    ({"WATCHER_PROJECT": "greedy-shark"}, "DISCORD_WEBHOOK_URL"),
+    ({"WATCHER_PROJECT": "greedy-shark", "DISCORD_WEBHOOK_URL": "https://x"}, None),
+    ({"WATCHER_PROJECT": "greedy-shark", "WATCHER_NOTIFY_FILE": "/tmp/o"}, None),
+])
+def test_main_config_error(env, expected):
+    assert main_config_error(env) == expected

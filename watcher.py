@@ -13,6 +13,9 @@ logic is testable without any of them.
 from __future__ import annotations
 
 import logging
+import os
+import sys
+import time
 import re
 from collections import defaultdict, deque
 from dataclasses import dataclass
@@ -165,3 +168,82 @@ class Watcher:
         line = redact(line, self.env)[:MAX_LINE] if line.strip() else "(logs unavailable)"
         self.notifier.send_staff_message(crash_message(n, c.name, line))
         self.tracker.forget(c.id)
+
+
+class DockerSDKPort:
+    """DockerPort backed by the Docker SDK, scoped to one compose project."""
+
+    def __init__(self, client, project: str) -> None:
+        self.client = client
+        self.project = project
+
+    def list_containers(self) -> list[ContainerInfo]:
+        found = self.client.containers.list(
+            all=True, filters={"label": f"com.docker.compose.project={self.project}"})
+        result = []
+        for c in found:
+            if c.labels.get("com.docker.compose.service") == "watcher":
+                continue  # never act on ourselves
+            state = c.attrs["State"]
+            result.append(ContainerInfo(c.id, c.name, state["FinishedAt"],
+                                        state["ExitCode"], state["OOMKilled"]))
+        return result
+
+    def stop(self, container_id: str) -> None:
+        self.client.containers.get(container_id).stop(timeout=HTTP_TIMEOUT)
+
+    def last_log_line(self, container_id: str) -> str:
+        raw = self.client.containers.get(container_id).logs(tail=20)
+        lines = [l for l in raw.decode(errors="replace").splitlines() if l.strip()]
+        return lines[-1] if lines else ""
+
+
+def main_config_error(env: Mapping[str, str]) -> str | None:
+    """Name of the missing setting that stops the watcher starting, or None."""
+    if not env.get("WATCHER_PROJECT", "").strip():
+        return "WATCHER_PROJECT"
+    if not env.get("WATCHER_NOTIFY_FILE") and not env.get("DISCORD_WEBHOOK_URL", "").strip():
+        return "DISCORD_WEBHOOK_URL"
+    return None
+
+
+POLL_SECONDS = 30
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s [%(levelname)s] %(message)s")
+    env = dict(os.environ)
+    missing = main_config_error(env)
+    if missing:
+        logging.error("%s is not set; refusing to start.", missing)
+        sys.exit(1)
+
+    import docker  # only the running watcher needs the SDK
+    from heartbeat import HEARTBEAT_ENV
+    from notifier import DiscordNotifier, FileNotifier
+
+    if env.get("WATCHER_NOTIFY_FILE"):
+        notifier = FileNotifier(env["WATCHER_NOTIFY_FILE"])  # smoke tests only
+    else:
+        notifier = DiscordNotifier(env["DISCORD_WEBHOOK_URL"], env.get("STAFF_ROLE_ID", ""))
+    port = DockerSDKPort(docker.from_env(timeout=HTTP_TIMEOUT), env["WATCHER_PROJECT"])
+    base_url = env.get("AZURACAST_BASE_URL", "")
+    watcher = Watcher(port, notifier, lambda: azuracast_up(base_url), env,
+                      env.get(HEARTBEAT_ENV) or None,
+                      limit=int(env.get("CRASH_LIMIT", "5")),
+                      window=float(env.get("CRASH_WINDOW_SECONDS", "1800")))
+
+    try:
+        names = ", ".join(c.name for c in port.list_containers()) or "(none yet)"
+    except Exception as e:
+        names = f"(could not list: {e})"
+    logging.info("Crash watcher started for project %s; watching: %s",
+                 env["WATCHER_PROJECT"], names)
+    while True:
+        watcher.tick(time.time())
+        time.sleep(POLL_SECONDS)
+
+
+if __name__ == "__main__":
+    main()

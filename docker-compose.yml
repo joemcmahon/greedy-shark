@@ -62,6 +62,8 @@ services:
     <<: *shark-common
     command: python grace_period_bot.py
     env_file: [.env]
+    environment:
+      WATCHER_HEARTBEAT_FILE: /state/.watcher_heartbeat
     volumes:
       - ./state:/state
       - ./stations.json:/app/stations.json:ro
@@ -69,6 +71,27 @@ services:
       - monitor-radiospiral
     healthcheck:
       test: ["CMD", "pgrep", "-f", "grace_period_bot.py"]
+      interval: 2m
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # Stops a crash-looping container after CRASH_LIMIT (5) crashes in 30 minutes
+  # and tells the Shark channel. Needs the Docker socket (root-equivalent on
+  # the host). WATCHER_PROJECT tells it which compose project to watch; it
+  # can't look itself up by HOSTNAME under host networking.
+  watcher:
+    <<: *shark-common
+    command: python watcher.py
+    env_file: [.env]
+    environment:
+      WATCHER_HEARTBEAT_FILE: /state/.watcher_heartbeat
+      WATCHER_PROJECT: ${COMPOSE_PROJECT_NAME}
+    volumes:
+      - ./state:/state
+      - /var/run/docker.sock:/var/run/docker.sock
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time; p = '/state/.watcher_heartbeat'; exit(0 if os.path.exists(p) and os.path.getmtime(p) > time.time() - 120 else 1)"]
       interval: 2m
       timeout: 10s
       retries: 3
