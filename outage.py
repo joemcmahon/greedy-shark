@@ -114,6 +114,7 @@ class OutageWatch:
         self.ended.add(self.since)
         self._clear_flags(now)
         self.mode = None
+        self.failed_probes = 0   # a half-counted probe must not carry into the next episode
         # A still-undelivered outage message is dropped: only "resumed" is sent.
         self.pending = ("plain", RESUME_AZ if reason == AZURACAST_DOWN else RESUME_STREAMS)
         logging.info("Outage over (%s); monitor alerts resumed", reason)

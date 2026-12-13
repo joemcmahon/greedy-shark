@@ -476,3 +476,22 @@ def test_garbage_reason_adopted_as_azuracast_down(tmp_path):
     w, _ = make_watch(tmp_path, [st])
     w.tick(T0)
     assert w.mode == "azuracast_down"
+
+
+def test_resume_resets_half_counted_probe(tmp_path):
+    sts = make_stations(tmp_path, ("radiospiral", "pulse"))
+    for st in sts:
+        down(st)
+    w, n = make_watch(tmp_path, sts, api=True)
+    w.tick(T0)
+    w.api_state["api"] = False
+    for st in sts:
+        down(st, now=T0 + 900)
+    w.tick(T0 + 900)                           # one failed probe counted
+    up(sts[0], now=T0 + 930)
+    w.tick(T0 + 930)                           # streams back: resume
+    assert w.mode is None
+    for st in sts:
+        down(st, now=T0 + 960)
+    w.tick(T0 + 960)                           # down again, one blip: not Azuracast-down
+    assert w.mode is None
