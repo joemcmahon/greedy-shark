@@ -5,11 +5,14 @@ from typing import Protocol
 
 import requests
 
+POST_TIMEOUT = 10  # seconds; a stalled post must never hang the caller
+
 
 class Notifier(Protocol):
     def send_message(self, message: str) -> None: ...
     def send_alert(self, reason: str, rms: float | None = None,
                    variance: float | None = None, stderr: str = "") -> None: ...
+    def send_staff_message(self, message: str) -> None: ...
 
 
 class DiscordNotifier:
@@ -22,7 +25,7 @@ class DiscordNotifier:
     def send_message(self, message: str) -> None:
         payload = {"content": f"\U0001F988 **{self.prefix}{message}**"}
         try:
-            resp = requests.post(self.webhook_url, json=payload)
+            resp = requests.post(self.webhook_url, json=payload, timeout=POST_TIMEOUT)
             if resp.status_code != 204:
                 logging.warning("Discord message failed: %s", resp.text)
         except Exception as e:
@@ -44,11 +47,24 @@ class DiscordNotifier:
             "allowed_mentions": {"roles": [self.staff_role_id]},
         }
         try:
-            resp = requests.post(self.webhook_url, json=payload)
+            resp = requests.post(self.webhook_url, json=payload, timeout=POST_TIMEOUT)
             if resp.status_code != 204:
                 logging.warning("Discord alert failed: %s", resp.text)
         except Exception as e:
             logging.error("Error sending Discord alert: %s", e)
+
+    def send_staff_message(self, message: str) -> None:
+        """A plain message that pings the staff role (no 'Stream issue' framing)."""
+        payload = {
+            "content": f"<@&{self.staff_role_id}> \U0001F988 **{self.prefix}{message}**",
+            "allowed_mentions": {"roles": [self.staff_role_id]},
+        }
+        try:
+            resp = requests.post(self.webhook_url, json=payload, timeout=POST_TIMEOUT)
+            if resp.status_code != 204:
+                logging.warning("Discord staff message failed: %s", resp.text)
+        except Exception as e:
+            logging.error("Error sending Discord staff message: %s", e)
 
 
 class FileNotifier:
@@ -62,6 +78,9 @@ class FileNotifier:
                    variance: float | None = None, stderr: str = "") -> None:
         self._append({"type": "alert", "reason": reason,
                       "rms": rms, "variance": variance, "stderr": stderr})
+
+    def send_staff_message(self, message: str) -> None:
+        self._append({"type": "staff_message", "content": message})
 
     def _append(self, record: dict) -> None:
         with open(self.path, "a") as f:
