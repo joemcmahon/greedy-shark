@@ -172,3 +172,12 @@ def test_expired_flag_does_not_pause(tmp_path):
     write_pause_flag(flag, "azuracast_down", 0, time.time() - 5000)
     inner = FileNotifier(tmp_path / "o")
     assert PausableNotifier(inner, flag).send_alert("x") is True
+
+
+@pytest.mark.parametrize("method,args", [("send_alert", ("x",)), ("send_staff_message", ("x",))])
+def test_empty_staff_role_sends_without_ping(method, args):
+    with patch("notifier.requests.post", return_value=Mock(status_code=204)) as post:
+        getattr(DiscordNotifier("u", ""), method)(*args)
+    payload = post.call_args.kwargs["json"]
+    assert "<@&" not in payload["content"]
+    assert payload["allowed_mentions"] == {"parse": []}

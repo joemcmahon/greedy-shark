@@ -21,6 +21,7 @@ from pause_flag import clear_pause_flag, read_pause_flag, write_pause_flag
 
 FRESH_SECONDS = 180      # a .monitor_state older than this is "unknown"
 RECHECK_SECONDS = 900    # Azuracast re-check / all-stations-down repeat
+FLAG_EXPIRED_OFFSET = 3600  # backdate a flag we can't delete so it reads as expired
 AZURACAST_DOWN = "azuracast_down"
 ALL_STATIONS_DOWN = "all_stations_down"
 
@@ -75,6 +76,7 @@ class OutageWatch:
         self.last_repeat = 0.0
         self.pending: tuple[str, str] | None = None   # ("staff" | "plain", text)
         self.failed_probes = 0   # consecutive failed /api/status probes while all down
+        self.ended: set[float] = set()   # 'since' of episodes already resumed
 
     # --- helpers ---------------------------------------------------------------
 
@@ -89,9 +91,12 @@ class OutageWatch:
         for st in self.stations:
             write_pause_flag(st.paths.alerts_paused, self.mode, self.since, now)
 
-    def _clear_flags(self) -> None:
+    def _clear_flags(self, now: float = 0.0) -> None:
         for st in self.stations:
-            clear_pause_flag(st.paths.alerts_paused)
+            if not clear_pause_flag(st.paths.alerts_paused):
+                # Can't delete it: overwrite it as already expired instead.
+                write_pause_flag(st.paths.alerts_paused, self.mode or AZURACAST_DOWN,
+                                 self.since, now - FLAG_EXPIRED_OFFSET)
 
     def _all_down_text(self) -> str:
         return all_down_message([(st.name, self.status_fn(st)) for st in self.stations])
@@ -105,8 +110,9 @@ class OutageWatch:
         self.pending = ("staff", text)
         logging.warning("Outage: %s; monitor alerts paused", mode)
 
-    def _resume(self, reason: str) -> None:
-        self._clear_flags()
+    def _resume(self, reason: str, now: float = 0.0) -> None:
+        self.ended.add(self.since)
+        self._clear_flags(now)
         self.mode = None
         # A still-undelivered outage message is dropped: only "resumed" is sent.
         self.pending = ("plain", RESUME_AZ if reason == AZURACAST_DOWN else RESUME_STREAMS)
@@ -148,7 +154,7 @@ class OutageWatch:
             return
 
         if "up" in conds:
-            self._resume(self.mode)
+            self._resume(self.mode, now)
         else:
             self._write_flags(now)
             if self.mode == AZURACAST_DOWN and now - self.last_api_check >= RECHECK_SECONDS:
@@ -157,10 +163,19 @@ class OutageWatch:
                     if len(self.stations) >= 2:
                         self._enter(ALL_STATIONS_DOWN, now)
                     else:
-                        self._resume(AZURACAST_DOWN)
+                        self._resume(AZURACAST_DOWN, now)
             elif self.mode == ALL_STATIONS_DOWN and now - self.last_repeat >= RECHECK_SECONDS:
-                self.last_repeat = now
-                self.pending = ("staff", self._all_down_text())
+                # Re-check Azuracast at each repeat: if it is down itself (two
+                # failed probes in a row), say so instead of "Azuracast is up".
+                if self._api_up():
+                    self.failed_probes = 0
+                    self.last_repeat = now
+                    self.pending = ("staff", self._all_down_text())
+                else:
+                    self.failed_probes += 1
+                    if self.failed_probes >= 2:
+                        self.failed_probes = 0
+                        self._enter(AZURACAST_DOWN, now)
         self._deliver()
 
     def _handle_leftover_flags(self, now: float, all_down: bool, any_up: bool) -> bool:
@@ -175,15 +190,20 @@ class OutageWatch:
         for st in self.stations:
             path = st.paths.alerts_paused
             f = read_pause_flag(path, now)
+            if f and float(f.get("since", -1)) in self.ended:
+                continue   # an episode we already resumed (its flag wouldn't go away)
             if f:
                 valid = valid or f
             elif os.path.exists(path):
                 clear_pause_flag(path)   # expired or unreadable leftover
         if not valid:
             return False
-        reason = valid.get("reason", AZURACAST_DOWN)
+        reason = valid.get("reason")
+        if reason not in (AZURACAST_DOWN, ALL_STATIONS_DOWN):
+            reason = AZURACAST_DOWN
         if any_up:
-            self._resume(reason)
+            self.since = float(valid.get("since", now))
+            self._resume(reason, now)
         elif all_down:
             self.mode = reason
             self.since = float(valid.get("since", now))

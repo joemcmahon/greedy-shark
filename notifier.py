@@ -35,9 +35,16 @@ class DiscordNotifier:
             logging.error("Error sending Discord message: %s", e)
         return False
 
+    def _ping(self) -> tuple[str, dict]:
+        """The staff mention and allowed_mentions; no ping if no role is set."""
+        if not (self.staff_role_id or "").strip():
+            return "", {"parse": []}
+        return f"<@&{self.staff_role_id}> ", {"roles": [self.staff_role_id]}
+
     def send_alert(self, reason: str, rms: float | None = None,
                    variance: float | None = None, stderr: str = "") -> bool:
-        content = (f"<@&{self.staff_role_id}> \U0001F988 \U0001F6A8 "
+        mention, allowed = self._ping()
+        content = (f"{mention}\U0001F988 \U0001F6A8 "
                    f"**{self.prefix}Stream issue detected**\n**Reason**: {reason}")
         if rms is not None:
             content += f"\n**RMS**: {rms:.2f}"
@@ -48,7 +55,7 @@ class DiscordNotifier:
 
         payload = {
             "content": content,
-            "allowed_mentions": {"roles": [self.staff_role_id]},
+            "allowed_mentions": allowed,
         }
         try:
             resp = requests.post(self.webhook_url, json=payload, timeout=POST_TIMEOUT)
@@ -63,9 +70,10 @@ class DiscordNotifier:
         """A plain message that pings the staff role (no 'Stream issue' framing).
 
         Returns True only if Discord accepted it, so callers can retry."""
+        mention, allowed = self._ping()
         payload = {
-            "content": f"<@&{self.staff_role_id}> \U0001F988 **{self.prefix}{message}**",
-            "allowed_mentions": {"roles": [self.staff_role_id]},
+            "content": f"{mention}\U0001F988 **{self.prefix}{message}**",
+            "allowed_mentions": allowed,
         }
         try:
             resp = requests.post(self.webhook_url, json=payload, timeout=POST_TIMEOUT)

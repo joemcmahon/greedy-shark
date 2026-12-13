@@ -406,3 +406,41 @@ def test_watcher_constructor_accepts_outage():
     w = Watcher(FakeDocker([bot()]), FileNotifier(__import__("tempfile").mkdtemp() + "/o"),
                 lambda: True, {}, None, outage=outage)
     assert w.outage is outage
+
+
+# --- deferred minors ------------------------------------------------------------
+
+def test_redact_short_secret_by_name():
+    env = {"AZURACAST_API_KEY": "k3y", "DISCORD_BOT_TOKEN": "t0k", "SOME_PASSWORD": "pw1"}
+    out = redact("key=k3y token=t0k pass=pw1", env)
+    assert "k3y" not in out and "t0k" not in out and "pw1" not in out
+
+
+def test_redact_leaves_known_harmless_config():
+    env = {"WATCHER_PROJECT": "greedy-shark", "WATCHER_HEARTBEAT_FILE": "/state/.watcher_heartbeat",
+           "CRASH_WINDOW_SECONDS": "18000000", "STATIONS_FILE": "stations.json"}
+    line = "project greedy-shark hb /state/.watcher_heartbeat window 18000000 file stations.json"
+    assert redact(line, env) == line
+
+
+def test_redact_short_value_of_unknown_name_still_kept():
+    # Not secret-looking and under 8 characters: left alone (e.g. CHECK_INTERVAL=60).
+    assert redact("interval 60", {"CHECK_INTERVAL": "60"}) == "interval 60"
+
+
+def test_backticks_in_log_line_cannot_break_code_block():
+    d = FakeDocker([bot()], logs={"id1": "boom ``` *bold* ```"})
+    w = make_watcher(d)
+    w.tick(0)
+    crash_n(d, w, 5)
+    content = w.notifier.get_records()[-1]["content"]
+    assert content.count("```") == 2          # only the block's own fences
+
+
+def test_crash_tick_error_still_runs_outage():
+    outage = Mock()
+    w = make_watcher(FakeDocker([bot()]))
+    w.outage = outage
+    w._crash_tick = Mock(side_effect=RuntimeError("bug"))
+    w.tick(5)                                  # must not raise
+    outage.tick.assert_called_once_with(5)
