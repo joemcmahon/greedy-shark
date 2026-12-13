@@ -11,7 +11,6 @@ from watcher import (
     Watcher,
     azuracast_up,
     crash_message,
-    is_crash_exit,
     redact,
     DockerSDKPort,
     main_config_error,
@@ -19,7 +18,13 @@ from watcher import (
 
 
 class FakeDocker:
-    """In-memory DockerPort. crash() gives a container a new exit."""
+    """In-memory DockerPort with real Docker's RestartCount semantics.
+
+    crash(): Docker's restart policy restarts it -> count + 1 (whatever the
+    exit code, and the container is usually running again by the next poll).
+    start_by_hand(): a manual start/restart resets the count to 0.
+    stop(): a deliberate stop never changes the count.
+    """
 
     def __init__(self, containers, logs=None):
         self.containers = {c.id: c for c in containers}
@@ -27,15 +32,16 @@ class FakeDocker:
         self.stopped = []
         self.fail_stop = False
         self.fail_logs = False
-        self._exits = 0
 
-    def _exit(self, cid, exit_code, oom):
-        self._exits += 1
+    def _set(self, cid, count):
         old = self.containers[cid]
-        self.containers[cid] = ContainerInfo(old.id, old.name, f"t{self._exits}", exit_code, oom)
+        self.containers[cid] = ContainerInfo(old.id, old.name, count)
 
-    def crash(self, cid, exit_code=1, oom=False):
-        self._exit(cid, exit_code, oom)
+    def crash(self, cid, times=1):
+        self._set(cid, self.containers[cid].restart_count + times)
+
+    def start_by_hand(self, cid):
+        self._set(cid, 0)
 
     def list_containers(self):
         return list(self.containers.values())
@@ -44,7 +50,6 @@ class FakeDocker:
         if self.fail_stop:
             raise RuntimeError("no such container")
         self.stopped.append(container_id)
-        self._exit(container_id, 143, False)   # a stop is a SIGTERM exit
 
     def last_log_line(self, container_id):
         if self.fail_logs:
@@ -52,11 +57,21 @@ class FakeDocker:
         return self.logs.get(container_id, "")
 
 
-def bot(cid="id1", name="greedy-shark-bot-1"):
-    return ContainerInfo(cid, name, "t0", 0, False)
+class FlakyNotifier(FileNotifier):
+    """FileNotifier whose deliveries fail while .down is True."""
+    down = False
+
+    def send_staff_message(self, message):
+        if self.down:
+            return False
+        return super().send_staff_message(message)
 
 
-def make_watcher(d, up=True, env=None, heartbeat_path=None, tmp=None):
+def bot(cid="id1", name="greedy-shark-bot-1", count=0):
+    return ContainerInfo(cid, name, count)
+
+
+def make_watcher(d, up=True, env=None, heartbeat_path=None, notifier=None):
     state = {"up": up}
 
     def check():
@@ -64,15 +79,15 @@ def make_watcher(d, up=True, env=None, heartbeat_path=None, tmp=None):
             raise state["up"]
         return state["up"]
 
-    path = (tmp or __import__("tempfile").mkdtemp()) + "/out.jsonl"
-    w = Watcher(d, FileNotifier(path), check, env or {}, heartbeat_path)
+    notifier = notifier or FileNotifier(__import__("tempfile").mkdtemp() + "/out.jsonl")
+    w = Watcher(d, notifier, check, env or {}, heartbeat_path)
     w.azuracast_state = state
     return w
 
 
-def crash_n(d, w, n, start=1, cid="id1", **kw):
+def crash_n(d, w, n, start=1, cid="id1"):
     for i in range(start, start + n):
-        d.crash(cid, **kw)
+        d.crash(cid)
         w.tick(i * 60)
 
 
@@ -89,6 +104,24 @@ def test_redact_webhook_and_env_values():
     assert "interval 60" in out and "/usr/local/bin" in out
 
 
+def test_redact_versioned_webhook_path():
+    out = redact("Max retries exceeded with url: /api/v10/webhooks/123/TOK.en-_x (Caused by", {})
+    assert "TOK" not in out and "123" not in out
+    assert "/api/v10/webhooks/[redacted]" in out
+
+
+def test_redact_url_encoded_secret():
+    env = {"AZURACAST_API_KEY": "p@ss/word+key"}
+    out = redact("GET /x?key=p%40ss%2Fword%2Bkey failed", env)
+    assert "p%40ss" not in out and "[redacted]" in out
+
+
+def test_redact_url_value_path():
+    env = {"SOME_URL": "https://h.example/secret/path/abcdef"}
+    out = redact("error at url: /secret/path/abcdef", env)
+    assert "/secret/path/abcdef" not in out
+
+
 def test_redact_longest_value_first():
     env = {"A_URL": "https://hook.example/abcdefgh", "B": "abcdefgh"}
     assert redact("x https://hook.example/abcdefgh y", env) == "x [redacted] y"
@@ -101,11 +134,6 @@ def test_tracker_sliding_window():
     for s in (0, 100, 200, 300):
         t.record("c", s)
     assert t.record("c", 1900) == 4   # crash at 0 aged out
-
-
-def test_is_crash_exit():
-    assert is_crash_exit(1, False) and is_crash_exit(2, False) and is_crash_exit(137, True)
-    assert not any(is_crash_exit(c, False) for c in (0, 137, 143))
 
 
 def test_five_crashes_stop_and_report():          # first poll only records FinishedAt
@@ -157,38 +185,33 @@ def test_posted_line_truncated_to_300_chars():
     assert "E" * 301 not in w.notifier.get_records()[-1]["content"]
 
 
-def test_planned_stop_not_counted():
+def test_crashes_between_polls_all_count():
     d = FakeDocker([bot()])
     w = make_watcher(d)
     w.tick(0)
-    crash_n(d, w, 5, exit_code=143)
-    crash_n(d, w, 5, start=6, exit_code=137, oom=False)
-    assert d.stopped == [] and w.notifier.get_records() == []
+    d.crash("id1", times=5)     # five restarts within one 30 s poll
+    w.tick(30)
+    assert d.stopped == ["id1"]
+    assert w.notifier.get_records()[-1]["content"].startswith("The Shark has crashed 5 times")
 
 
-def test_oom_kill_counted():
-    d = FakeDocker([bot()])
+def test_manual_start_resets_baseline():
+    d = FakeDocker([bot(count=8)])
     w = make_watcher(d)
     w.tick(0)
-    crash_n(d, w, 5, exit_code=137, oom=True)
+    d.start_by_hand("id1")      # count drops 8 -> 0: not a crash, new baseline
+    w.tick(60)
+    crash_n(d, w, 4, start=2)
+    assert d.stopped == []
+    crash_n(d, w, 1, start=6)
     assert d.stopped == ["id1"]
 
 
-def test_manual_start_not_counted():
-    # A start (by hand or by Docker) doesn't change FinishedAt; only exits do.
-    d = FakeDocker([ContainerInfo("id1", "b", "t-old", 1, False)])
-    w = make_watcher(d)
-    for i in range(10):
-        w.tick(i * 60)
-    assert d.stopped == [] and w.notifier.get_records() == []
-
-
 def test_first_sight_not_counted():
-    d = FakeDocker([ContainerInfo("id1", "b", "t-old", 1, False)])
+    d = FakeDocker([bot(count=40)])   # crash-looped before the watcher started
     w = make_watcher(d)
     w.tick(0)
-    # A deploy recreates the container: new id, also with a crash in its past.
-    d.containers = {"id2": ContainerInfo("id2", "b", "t-old2", 1, False)}
+    d.containers = {"id2": bot("id2", count=12)}   # a deploy recreated it
     w.tick(60)
     crash_n(d, w, 4, start=2, cid="id2")
     assert d.stopped == []
@@ -229,7 +252,7 @@ def test_stopped_container_not_counted_again():
     w.tick(0)
     crash_n(d, w, 5)
     for i in range(6, 20):
-        w.tick(i * 60)        # sees the watcher's own stop exit (143) and nothing else
+        w.tick(i * 60)        # a stopped container's count doesn't move
     assert d.stopped == ["id1"]
     assert len(w.notifier.get_records()) == 1
 
@@ -239,10 +262,33 @@ def test_crashes_after_manual_start_counted_again():
     w = make_watcher(d)
     w.tick(0)
     crash_n(d, w, 5)
-    w.tick(400)               # picks up the stop's exit
-    crash_n(d, w, 5, start=10)  # someone started it; still broken
+    d.start_by_hand("id1")    # someone starts it; still broken
+    w.tick(400)
+    crash_n(d, w, 5, start=10)
     assert d.stopped == ["id1", "id1"]
     assert len(w.notifier.get_records()) == 2
+
+
+def test_undelivered_message_does_not_stop_and_retries(tmp_path):
+    d = FakeDocker([bot()], logs={"id1": "boom"})
+    n = FlakyNotifier(tmp_path / "o.jsonl"); n.down = True
+    w = make_watcher(d, notifier=n)
+    w.tick(0)
+    crash_n(d, w, 5)
+    w.tick(400)
+    assert d.stopped == [] and n.get_records() == []   # nobody told -> not stopped
+    n.down = False
+    w.tick(430)               # no new crash needed: retried on the next poll
+    assert d.stopped == ["id1"]
+    assert len(n.get_records()) == 1
+
+
+def test_heartbeat_not_touched_when_docker_unreachable(tmp_path):
+    hb = tmp_path / "hb"
+    d = FakeDocker([bot()])
+    d.list_containers = Mock(side_effect=RuntimeError("socket gone"))
+    make_watcher(d, heartbeat_path=str(hb)).tick(0)
+    assert not hb.exists()
 
 
 def test_tick_touches_heartbeat(tmp_path):
@@ -294,12 +340,11 @@ def test_azuracast_up_without_base_url_is_false():
 # --- Docker adapter -----------------------------------------------------------
 
 def test_sdk_port_excludes_self_and_filters_by_project():
-    state = {"FinishedAt": "2026-12-13T16:00:00Z", "ExitCode": 1, "OOMKilled": False}
-    bot = Mock(id="b1", labels={"com.docker.compose.service": "bot"}, attrs={"State": state}); bot.name = "greedy-shark-bot-1"
-    selfc = Mock(id="w1", labels={"com.docker.compose.service": "watcher"}, attrs={"State": state}); selfc.name = "greedy-shark-watcher-1"
+    bot = Mock(id="b1", labels={"com.docker.compose.service": "bot"}, attrs={"RestartCount": 3}); bot.name = "greedy-shark-bot-1"
+    selfc = Mock(id="w1", labels={"com.docker.compose.service": "watcher"}, attrs={"RestartCount": 0}); selfc.name = "greedy-shark-watcher-1"
     client = Mock(); client.containers.list.return_value = [bot, selfc]
     port = DockerSDKPort(client, project="greedy-shark")
-    assert port.list_containers() == [ContainerInfo("b1", "greedy-shark-bot-1", "2026-12-13T16:00:00Z", 1, False)]
+    assert port.list_containers() == [ContainerInfo("b1", "greedy-shark-bot-1", 3)]
     client.containers.list.assert_called_with(all=True, filters={"label": "com.docker.compose.project=greedy-shark"})
 
 

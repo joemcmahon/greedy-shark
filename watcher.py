@@ -1,11 +1,14 @@
 """Crash watcher: stop a crash-looping Shark container and tell the channel.
 
 Every 30 seconds, look at each container in the compose project (except the
-watcher itself). A container whose last exit is new since the previous poll,
-and was a crash (see is_crash_exit), counts one crash -- but only while the
-Azuracast API answers, so an Azuracast outage never gets a container stopped.
-At CRASH_LIMIT crashes within CRASH_WINDOW_SECONDS the container is stopped
-and the Shark channel is told, with secrets redacted from the error line.
+watcher itself). Docker's RestartCount goes up only when the restart policy
+restarts a container after an unplanned exit (a deliberate stop never raises
+it; a manual start resets it to 0), so each increase is a crash. Crashes count
+only while the Azuracast API answers, so an Azuracast outage never gets a
+container stopped. At CRASH_LIMIT crashes within CRASH_WINDOW_SECONDS the
+Shark channel is told, with secrets redacted from the error line, and the
+container is stopped -- only once the message is delivered, so nothing is
+ever stopped without anyone being told. Undelivered messages are retried.
 
 All Docker, HTTP and Discord access goes through injected objects so the
 logic is testable without any of them.
@@ -17,6 +20,7 @@ import os
 import sys
 import time
 import re
+from urllib.parse import quote, urlsplit
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Callable, Mapping, Protocol
@@ -28,24 +32,18 @@ from heartbeat import touch_heartbeat
 HTTP_TIMEOUT = 10  # seconds
 MAX_LINE = 300     # characters of the error line to post
 
-# Exit codes from a deliberate stop/restart: 0 clean, 143 SIGTERM, 137 SIGKILL
-# after the stop timeout. An out-of-memory kill is also 137 but is a crash.
-PLANNED_EXIT_CODES = frozenset({0, 137, 143})
-
 # Environment variables that are never secrets (and would garble the line).
 REDACT_ALLOWLIST = frozenset({"PATH", "HOME", "HOSTNAME", "LANG", "TERM", "PWD",
                               "SHLVL", "GPG_KEY"})
 REDACT_MIN_LEN = 8
-WEBHOOK_PATH = re.compile(r"/api/webhooks/\d+/[\w-]+")
+WEBHOOK_PATH = re.compile(r"/webhooks/\d+/[\w.-]+")  # also /api/v10/webhooks/...
 
 
 @dataclass(frozen=True)
 class ContainerInfo:
     id: str
     name: str
-    finished_at: str   # Docker's State.FinishedAt; compared for equality only
-    exit_code: int
-    oom_killed: bool
+    restart_count: int   # Docker's RestartCount
 
 
 class DockerPort(Protocol):
@@ -54,18 +52,21 @@ class DockerPort(Protocol):
     def last_log_line(self, container_id: str) -> str: ...
 
 
-def is_crash_exit(exit_code: int, oom_killed: bool) -> bool:
-    return oom_killed or exit_code not in PLANNED_EXIT_CODES
-
-
 def redact(text: str, env: Mapping[str, str]) -> str:
     """Replace environment values that could be secrets, and webhook paths."""
     secrets = {v for k, v in env.items()
                if v and len(v) >= REDACT_MIN_LEN
                and k not in REDACT_ALLOWLIST and not k.startswith("PYTHON")}
-    for value in sorted(secrets, key=len, reverse=True):
+    variants = set()
+    for v in secrets:
+        variants.add(v)
+        variants.add(quote(v, safe=""))       # URL-encoded, as in a query string
+        path = urlsplit(v).path if "://" in v else ""
+        if len(path) >= REDACT_MIN_LEN:
+            variants.add(path)                # urllib3 errors print only the path
+    for value in sorted(variants, key=len, reverse=True):
         text = text.replace(value, "[redacted]")
-    return WEBHOOK_PATH.sub("/api/webhooks/[redacted]", text)
+    return WEBHOOK_PATH.sub("/webhooks/[redacted]", text)
 
 
 class CrashTracker:
@@ -82,6 +83,9 @@ class CrashTracker:
         while q and q[0] < now - self.window:
             q.popleft()
         return len(q)
+
+    def count(self, key: str, now: float) -> int:
+        return self.record(key, now, count=0)
 
     def forget(self, key: str) -> None:
         self._crashes.pop(key, None)
@@ -117,56 +121,64 @@ class Watcher:
         self.heartbeat_path = heartbeat_path
         self.tracker = CrashTracker(limit, window)
         self.limit = limit
-        self.last_finished: dict[str, str] = {}
+        self.baseline: dict[str, int] = {}
 
     def tick(self, now: float) -> None:
-        if self.heartbeat_path:
-            touch_heartbeat(self.heartbeat_path)
         try:
             containers = self.docker.list_containers()
         except Exception as e:
+            # No heartbeat: a watcher that can't see Docker must look dead.
             logging.error("Could not list containers: %s", e)
             return
+        if self.heartbeat_path:
+            touch_heartbeat(self.heartbeat_path)
 
-        crashed = []
+        crashed: list[tuple[ContainerInfo, int]] = []
         for c in containers:
-            previous = self.last_finished.get(c.id)
-            self.last_finished[c.id] = c.finished_at
-            if previous is None or previous == c.finished_at:
-                continue  # first sight, or no new exit
-            if is_crash_exit(c.exit_code, c.oom_killed):
-                logging.warning("Crash: %s exited %s (oom=%s)", c.name, c.exit_code, c.oom_killed)
-                crashed.append(c)
-        if not crashed:
-            return
+            previous = self.baseline.get(c.id)
+            self.baseline[c.id] = c.restart_count
+            # First sight, no change, or a manual start reset it: no crash.
+            if previous is not None and c.restart_count > previous:
+                delta = c.restart_count - previous
+                logging.warning("Crash: %s restarted %d time(s)", c.name, delta)
+                crashed.append((c, delta))
+        seen = {c.id for c in containers}
+        self.baseline = {k: v for k, v in self.baseline.items() if k in seen}
 
-        try:
-            up = self.azuracast_check()
-        except Exception as e:
-            logging.warning("Azuracast check raised: %s", e)
-            up = False
-        if not up:
-            logging.info("Azuracast not answering; %d crash(es) not counted", len(crashed))
-            return
+        if crashed:
+            try:
+                up = self.azuracast_check()
+            except Exception as e:
+                logging.warning("Azuracast check raised: %s", e)
+                up = False
+            if up:
+                for c, delta in crashed:
+                    self.tracker.record(c.id, now, count=delta)
+            else:
+                logging.info("Azuracast not answering; %d crash(es) not counted", len(crashed))
 
-        for c in crashed:
-            n = self.tracker.record(c.id, now)
+        # Containers at the limit, including ones whose message didn't get
+        # through last time (retried every poll until delivered).
+        for c in containers:
+            n = self.tracker.count(c.id, now)
             if n >= self.limit:
                 self._give_up(c, n)
 
     def _give_up(self, c: ContainerInfo, n: int) -> None:
         try:
-            line = self.docker.last_log_line(c.id)
+            line = self.docker.last_log_line(c.id)  # before stopping: the stop's own output isn't the error
         except Exception as e:
             logging.error("Could not read logs of %s: %s", c.name, e)
             line = ""
+        line = redact(line, self.env)[:MAX_LINE] if line.strip() else "(logs unavailable)"
+        if not self.notifier.send_staff_message(crash_message(n, c.name, line)):
+            logging.error("Crash message for %s not delivered; not stopping it yet", c.name)
+            return
         try:
             self.docker.stop(c.id)
             logging.error("Stopped %s after %d crashes", c.name, n)
         except Exception as e:
             logging.error("Could not stop %s: %s", c.name, e)
-        line = redact(line, self.env)[:MAX_LINE] if line.strip() else "(logs unavailable)"
-        self.notifier.send_staff_message(crash_message(n, c.name, line))
         self.tracker.forget(c.id)
 
 
@@ -184,9 +196,7 @@ class DockerSDKPort:
         for c in found:
             if c.labels.get("com.docker.compose.service") == "watcher":
                 continue  # never act on ourselves
-            state = c.attrs["State"]
-            result.append(ContainerInfo(c.id, c.name, state["FinishedAt"],
-                                        state["ExitCode"], state["OOMKilled"]))
+            result.append(ContainerInfo(c.id, c.name, c.attrs["RestartCount"]))
         return result
 
     def stop(self, container_id: str) -> None:

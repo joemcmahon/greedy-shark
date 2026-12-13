@@ -12,7 +12,7 @@ class Notifier(Protocol):
     def send_message(self, message: str) -> None: ...
     def send_alert(self, reason: str, rms: float | None = None,
                    variance: float | None = None, stderr: str = "") -> None: ...
-    def send_staff_message(self, message: str) -> None: ...
+    def send_staff_message(self, message: str) -> bool: ...
 
 
 class DiscordNotifier:
@@ -53,18 +53,22 @@ class DiscordNotifier:
         except Exception as e:
             logging.error("Error sending Discord alert: %s", e)
 
-    def send_staff_message(self, message: str) -> None:
-        """A plain message that pings the staff role (no 'Stream issue' framing)."""
+    def send_staff_message(self, message: str) -> bool:
+        """A plain message that pings the staff role (no 'Stream issue' framing).
+
+        Returns True only if Discord accepted it, so callers can retry."""
         payload = {
             "content": f"<@&{self.staff_role_id}> \U0001F988 **{self.prefix}{message}**",
             "allowed_mentions": {"roles": [self.staff_role_id]},
         }
         try:
             resp = requests.post(self.webhook_url, json=payload, timeout=POST_TIMEOUT)
-            if resp.status_code != 204:
-                logging.warning("Discord staff message failed: %s", resp.text)
+            if resp.status_code in (200, 204):
+                return True
+            logging.warning("Discord staff message failed: %s", resp.text)
         except Exception as e:
             logging.error("Error sending Discord staff message: %s", e)
+        return False
 
 
 class FileNotifier:
@@ -79,8 +83,9 @@ class FileNotifier:
         self._append({"type": "alert", "reason": reason,
                       "rms": rms, "variance": variance, "stderr": stderr})
 
-    def send_staff_message(self, message: str) -> None:
+    def send_staff_message(self, message: str) -> bool:
         self._append({"type": "staff_message", "content": message})
+        return True
 
     def _append(self, record: dict) -> None:
         with open(self.path, "a") as f:
