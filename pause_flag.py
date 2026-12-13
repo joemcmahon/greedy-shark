@@ -23,6 +23,7 @@ def write_pause_flag(path: str, reason: str, since: float, now: float) -> None:
         fd, tmp = tempfile.mkstemp(prefix=".alerts_paused.", dir=os.path.dirname(path) or ".")
         with os.fdopen(fd, "w") as f:
             json.dump(data, f)
+        os.chmod(tmp, 0o644)  # mkstemp makes it 0600; match the other state files
         os.replace(tmp, path)
     except OSError as e:
         logging.error("Could not write pause flag %s: %s", path, e)

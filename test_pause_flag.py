@@ -48,3 +48,9 @@ def test_write_unwritable_does_not_raise(tmp_path):
 def test_write_leaves_no_temp_files(tmp_path):
     write_pause_flag(str(tmp_path / "f"), "azuracast_down", since=0, now=0)
     assert [x.name for x in tmp_path.iterdir()] == ["f"]
+
+
+def test_flag_readable_like_other_state_files(tmp_path):
+    p = tmp_path / "f"
+    write_pause_flag(str(p), "azuracast_down", since=0, now=0)
+    assert p.stat().st_mode & 0o777 == 0o644
