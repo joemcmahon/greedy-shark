@@ -81,7 +81,7 @@ fi
 # 3. Per-station env files and state directories.
 secondary=0
 for name in "${stations[@]}"; do
-    [[ "$name" == radiospiral ]] || secondary=1
+    [[ "$name" == one ]] || secondary=1
     [[ -f "stations/$name.env" ]] || not_a_file "stations/$name.env"
     dir="state/$name"
     if [[ -e "$dir" && ! -d "$dir" ]]; then
@@ -99,7 +99,7 @@ done
 #    suspended streamers.
 for f in "${STATE_FILES[@]}"; do
     if [[ -e "$f" ]]; then
-        fail "$f is still in the project root (old single-station layout). Move it into state/radiospiral/ (or delete it if that directory already has a newer copy)."
+        fail "$f is still in the project root (old single-station layout). Move it into state/one/ (or delete it if that directory already has a newer copy)."
     fi
 done
 

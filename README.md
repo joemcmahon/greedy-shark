@@ -132,7 +132,7 @@ From the project directory:
 # Only run the checks; change nothing
 ./deploy.sh --check
 
-# By hand instead: the bot and the radiospiral monitor...
+# By hand instead: the bot and the `one` monitor...
 docker compose up -d --build
 # ...plus the secondary stations' monitors (pulse, inner, outer)
 docker compose --profile secondary up -d --build
@@ -144,11 +144,11 @@ docker compose logs -f
 docker compose down
 ```
 
-This builds one image (Python 3.10 + ffmpeg) and starts the `monitor-radiospiral` container plus one `bot` container (and, with `--profile secondary`, one `monitor-<station>` container for each of the other stations) (names are prefixed with the compose project name, which defaults to the directory name). They use host networking, restart automatically unless stopped, and share state through bind-mounted directories under `state/`. See "Multiple stations" below for the per-station setup.
+This builds one image (Python 3.10 + ffmpeg) and starts the `monitor-one` container plus one `bot` container (and, with `--profile secondary`, one `monitor-<station>` container for each of the other stations) (names are prefixed with the compose project name, which defaults to the directory name). They use host networking, restart automatically unless stopped, and share state through bind-mounted directories under `state/`. See "Multiple stations" below for the per-station setup.
 
 Notes:
 - The containers get `.env` (and, for monitors, `stations/<name>.env`) at startup through `env_file`; they are not baked into the image. After editing them, run `docker compose up -d` again to recreate the containers.
-- `deploy.sh` refuses to deploy if `.env`, `stations.json`, or a listed station's `stations/<name>.env` is missing or is a directory, if old single-station state files are still in the project root, or if `docker compose config` fails. It adds `--profile secondary` when `stations.json` lists any station other than radiospiral (the profile starts all three secondary monitors, so all three env files must exist). After `up` it watches the containers: any restart fails the deploy at once and prints the last log lines; otherwise it succeeds once `check_shark_health.sh` passes and at least `DEPLOY_SETTLE` seconds (default 60) have gone by, and gives up after `DEPLOY_TIMEOUT` seconds (default 180). Exit codes: 0 deployed and healthy, 1 checks failed (nothing deployed) or not healthy in time, 2 `up` failed or a container would not stay up.
+- `deploy.sh` refuses to deploy if `.env`, `stations.json`, or a listed station's `stations/<name>.env` is missing or is a directory, if old single-station state files are still in the project root, or if `docker compose config` fails. It adds `--profile secondary` when `stations.json` lists any station other than `one` (the profile starts all three secondary monitors, so all three env files must exist). After `up` it watches the containers: any restart fails the deploy at once and prints the last log lines; otherwise it succeeds once `check_shark_health.sh` passes and at least `DEPLOY_SETTLE` seconds (default 60) have gone by, and gives up after `DEPLOY_TIMEOUT` seconds (default 180). Exit codes: 0 deployed and healthy, 1 checks failed (nothing deployed) or not healthy in time, 2 `up` failed or a container would not stay up.
 - The `watcher` container stops any Shark container that crashes 5 times within 30 minutes and posts "The Shark has crashed N times, someone needs to go look at it." to the Shark channel with a staff ping, the container's name, and its last log line (with secrets and webhook tokens replaced by `[redacted]`; values shorter than 8 characters are not treated as secrets). Crashes while the Azuracast API isn't answering don't count, so an Azuracast outage never gets a container stopped. A crash is any restart by Docker's restart policy (the container's restart count going up), so a deliberate stop, restart, or `./deploy.sh` never counts. It only stops a container once its message has been delivered; if Discord can't be reached it keeps retrying and leaves the container running. A container it stopped stays stopped until someone fixes the cause and runs `./deploy.sh`. It needs the Docker socket, which gives it root-equivalent control of Docker on the host. It writes `state/.watcher_heartbeat` every 30 seconds; if that goes stale for 5 minutes, the bot posts "The crash watcher has stopped; someone needs to go look at it." once.
 - The `watcher` also handles outages. When every station listed in `stations.json` has stopped answering for 2 checks, it asks Azuracast's `/api/status`. If that doesn't answer either, it posts "Azuracast appears to be down. Going to once-every-fifteen-minutes check mode and will restart monitoring when it is up." once (with a staff ping) and re-checks every 15 minutes. With 2 or more stations and the API answering, it instead pings staff every 15 minutes that every station's stream is down, with each station's stream-server and AutoDJ status. With only one station and the API answering, it does nothing and the monitor alerts as usual. While an outage lasts it keeps a pause flag (`state/<station>/.alerts_paused`) that stops the monitors' own alerts; the flag expires after 20 minutes unless the watcher renews it, so a dead watcher can't leave monitoring muted. As soon as any stream answers it removes the flags and posts "monitoring resumed". Every one of these messages is retried every 30 seconds until Discord accepts it. A monitor whose stream isn't answering holds its first alert one extra minute only while Azuracast's API is also down, so the watcher's single message comes first.
 - `check_shark_health.sh` reports the status, health, and restart count of every container in the compose project. It exits 0 when everything is healthy, 1 when something is running but unhealthy, and 2 when any container is not running, so you can run it from cron.
@@ -161,12 +161,12 @@ One bot and one monitor per station. Setup:
 2. For each station, copy `stations/<name>.env.example` to `stations/<name>.env` and fill it in. It sets `STATION_NAME`, `STREAM_URL`, `AZURACAST_STATION_ID`, `STATE_DIR=/state`, and `STREAMERS_ENABLED`. It is loaded after `.env`, so it overrides it. The shortcodes and stream URLs in the pulse, inner, and outer examples are placeholders: confirm them against Azuracast.
 3. Copy `stations.json.example` to `stations.json`. The bot reads it (path from `STATIONS_FILE`) to learn the station names and where each station's state lives. At most one station may have `"streamers_enabled": true`; the streamer commands apply to that one.
 4. **Create `stations.json` before the first `up`.** The bot's bind mount points at it; if the file does not exist, Docker creates a *directory* with that name and the bot crash-loops with "cannot read file" (this happened in production on 2026-12-11). `deploy.sh` checks for it.
-5. **Move the two station-specific settings out of `.env`.** If your `.env` came from an older single-station install it still holds `STREAM_URL` and `AZURACAST_STATION_ID` for radiospiral. Move just those two settings into `stations/radiospiral.env` and delete them from `.env`. A station env file that omits them then fails loudly instead of silently inheriting radiospiral's stream. Leave `AZURACAST_API_KEY` and the other secrets in `.env`; the bot reads only that file.
+5. **Move the two station-specific settings out of `.env`.** If your `.env` came from an older single-station install it still holds `STREAM_URL` and `AZURACAST_STATION_ID` for the main station. Move just those two settings into `stations/one.env` and delete them from `.env`. A station env file that omits them then fails loudly instead of silently inheriting the main station's stream. Leave `AZURACAST_API_KEY` and the other secrets in `.env`; the bot reads only that file.
 6. Start with `./deploy.sh` (or `docker compose up -d --build`).
 
-**Running fewer than four stations.** `docker compose up -d` starts only the radiospiral monitor and the bot: the pulse, inner, and outer monitors are in the Compose profile `secondary`. Add `--profile secondary` (or set `COMPOSE_PROFILES=secondary` in the environment or in `.env`) to start them too, for example `docker compose --profile secondary up -d`. The bot waits only for the radiospiral monitor. `stations.json` may list only the stations that actually exist, so a one-station install lists just radiospiral. Note that `docker compose down` only stops services whose profile is active, so use the same `--profile` flag with `down`. Profile behaviour is written from memory of Docker Compose and is **unverified until run on the test server**.
+**Running fewer than four stations.** `docker compose up -d` starts only the `one` monitor and the bot: the pulse, inner, and outer monitors are in the Compose profile `secondary`. Add `--profile secondary` (or set `COMPOSE_PROFILES=secondary` in the environment or in `.env`) to start them too, for example `docker compose --profile secondary up -d`. The bot waits only for the `one` monitor. `stations.json` may list only the stations that actually exist, so a single-station install lists just `one`. Note that `docker compose down` only stops services whose profile is active, so use the same `--profile` flag with `down`. Profile behaviour is written from memory of Docker Compose and is **unverified until run on the test server**.
 
-State layout: each monitor mounts `./state/<name>` as `/state` and keeps its three state files there. The bot mounts the whole `./state` directory and finds each station's files via `state_dir` in `stations.json` (for example `/state/radiospiral`). To add a station, add a `monitor-<name>` service to `docker-compose.yml`, a `stations/<name>.env`, and a `stations.json` entry; give the new service `profiles: [secondary]` like the other secondary monitors (the bot's `depends_on` lists only the radiospiral monitor).
+State layout: each monitor mounts `./state/<name>` as `/state` and keeps its three state files there. The bot mounts the whole `./state` directory and finds each station's files via `state_dir` in `stations.json` (for example `/state/one`). To add a station, add a `monitor-<name>` service to `docker-compose.yml`, a `stations/<name>.env`, and a `stations.json` entry; give the new service `profiles: [secondary]` like the other secondary monitors (the bot's `depends_on` lists only the `one` monitor).
 
 **Separate test stack.** `docker compose -p <project> up -d` starts a second, independent stack: there are no fixed container names, so nothing collides with production. Run it from its own checkout or directory with its **own** `.env` containing a test Discord webhook, bot token, and channel, and its own `state/`. Never reuse production webhooks in a test stack, or a test run can post to a production channel.
 
@@ -177,15 +177,15 @@ State layout: each monitor mounts `./state/<name>` as `/state` and keeps its thr
 3. Move the old state files into the new layout (this keeps the list of suspended streamers):
 
 ```bash
-mkdir -p state/radiospiral && mv .grace_period_until .auto_suspended_streamers .monitor_state state/radiospiral/
+mkdir -p state/one && mv .grace_period_until .auto_suspended_streamers .monitor_state state/one/
 ```
 
 Without this, Docker creates empty `state/<name>` directories and the monitors start with empty state; the old root-level files are simply ignored.
-4. Create `stations/radiospiral.env`, `stations.json`, and the other files as above (including moving `STREAM_URL` and `AZURACAST_STATION_ID` out of `.env`), then `./deploy.sh`, which refuses to start while old state files are still in the project root.
+4. Create `stations/one.env`, `stations.json`, and the other files as above (including moving `STREAM_URL` and `AZURACAST_STATION_ID` out of `.env`), then `./deploy.sh`, which refuses to start while old state files are still in the project root.
 
 ### Bot commands per station
 
-`!woi` (`!working-on-it`), `!cg` (`!cancel-grace`), `!gs` (`!grace-status`), and `!shark-status` always take a station name, even on a single-station install: type `!woi radiospiral`, `!gs pulse`, and so on. The bot refuses rather than guessing when the name is missing or unknown. Each station has its own grace period. A grace period silences that station's alerts whether or not a streamer is connected. The streamer commands (`!streamers`, `!shark`, `!unshark`, `!sharked`, `!retrack`) apply only to the one streamers-enabled station.
+`!woi` (`!working-on-it`), `!cg` (`!cancel-grace`), `!gs` (`!grace-status`), and `!shark-status` always take a station name, even on a single-station install: type `!woi one`, `!gs pulse`, and so on. The bot refuses rather than guessing when the name is missing or unknown. Each station has its own grace period. A grace period silences that station's alerts whether or not a streamer is connected. The streamer commands (`!streamers`, `!shark`, `!unshark`, `!sharked`, `!retrack`) apply only to the one streamers-enabled station.
 
 ### 5 (alternative). Run it directly with Python
 
@@ -201,7 +201,7 @@ touch .grace_period_until .auto_suspended_streamers .monitor_state
 # The bot always needs a station list. For a single station, create stations.json:
 cat > stations.json <<'JSON'
 [
-  {"name": "radiospiral", "state_dir": ".", "azuracast_station_id": "my_station", "streamers_enabled": true}
+  {"name": "one", "state_dir": ".", "azuracast_station_id": "my_station", "streamers_enabled": true}
 ]
 JSON
 
@@ -210,7 +210,7 @@ python monitor_stream.py
 python grace_period_bot.py
 ```
 
-`stations.json` is required by the bot (it refuses to start without it), and `state_dir` must be the directory the monitor uses as `STATE_DIR` (`.` here, matching the monitor's default). The `.env` file for a Python install holds everything, including `STREAM_URL` and `AZURACAST_STATION_ID`; set `STATION_NAME=radiospiral` there too if you want alerts prefixed. Even with one station, the bot commands need the station name: `!woi radiospiral`.
+`stations.json` is required by the bot (it refuses to start without it), and `state_dir` must be the directory the monitor uses as `STATE_DIR` (`.` here, matching the monitor's default). The `.env` file for a Python install holds everything, including `STREAM_URL` and `AZURACAST_STATION_ID`; set `STATION_NAME=one` there too if you want alerts prefixed. Even with one station, the bot commands need the station name: `!woi one`.
 
 Both processes look for `.env` and the state files in the **current working directory**, so start them from the project directory. Under systemd, set `WorkingDirectory=` to the project directory.
 

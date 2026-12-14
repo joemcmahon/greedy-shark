@@ -5,7 +5,7 @@
 # There is no container_name anywhere, so a second stack started with
 # `docker compose -p <project> up -d` cannot collide with production.
 #
-# Profiles: radiospiral and the bot have no profile, so a plain
+# Profiles: monitor-one and the bot have no profile, so a plain
 # `docker compose up -d` starts only those two. The other monitors are in the
 # `secondary` profile; start them with `--profile secondary` or
 # COMPOSE_PROFILES=secondary. (Profile behaviour not yet verified; to be
@@ -23,12 +23,12 @@ x-monitor-healthcheck: &monitor-healthcheck
   start_period: 30s
 
 services:
-  monitor-radiospiral:
+  monitor-one:
     <<: *shark-common
     command: python monitor_stream.py
-    env_file: [.env, stations/radiospiral.env]
+    env_file: [.env, stations/one.env]
     volumes:
-      - ./state/radiospiral:/state
+      - ./state/one:/state
     healthcheck: *monitor-healthcheck
 
   monitor-pulse:
@@ -68,7 +68,7 @@ services:
       - ./state:/state
       - ./stations.json:/app/stations.json:ro
     depends_on:
-      - monitor-radiospiral
+      - monitor-one
     healthcheck:
       test: ["CMD", "pgrep", "-f", "grace_period_bot.py"]
       interval: 2m
