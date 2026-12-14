@@ -104,6 +104,13 @@ for f in "${STATE_FILES[@]}"; do
 done
 
 # 5. Let compose validate the file and the env files it references.
+#    The bot and the watcher carry stations.json's hash as a label, so a
+#    changed station list makes `up` recreate them (they read it only at
+#    startup).
+if [[ -f stations.json ]]; then
+    STATIONS_JSON_SHA256=$(sha256sum stations.json | cut -d' ' -f1)
+    export STATIONS_JSON_SHA256
+fi
 profile_args=()
 if [[ $secondary -eq 1 ]]; then
     profile_args=(--profile secondary)

@@ -58,9 +58,15 @@ services:
       - ./state/outer:/state
     healthcheck: *monitor-healthcheck
 
+  # The bot and the watcher read stations.json only at startup, and compose
+  # can't see a mounted file's contents. deploy.sh sets STATIONS_JSON_SHA256,
+  # so this label changes whenever stations.json does and compose recreates
+  # both containers.
   bot:
     <<: *shark-common
     command: python grace_period_bot.py
+    labels:
+      shark.stations-json-sha256: ${STATIONS_JSON_SHA256:-}
     env_file: [.env]
     environment:
       WATCHER_HEARTBEAT_FILE: /state/.watcher_heartbeat
@@ -83,6 +89,8 @@ services:
   watcher:
     <<: *shark-common
     command: python watcher.py
+    labels:
+      shark.stations-json-sha256: ${STATIONS_JSON_SHA256:-}
     env_file: [.env]
     environment:
       WATCHER_HEARTBEAT_FILE: /state/.watcher_heartbeat
